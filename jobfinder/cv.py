@@ -152,10 +152,17 @@ _TEX = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#
         "}": r"\}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
 
 
+# characters pdflatex stops on (the AI's French typography: a narrow no-break space before ':' '!' '?'): their LaTeX form
+_TEX_UNICODE = {"\u00a0": "~", "\u202f": "~", "\u2009": " ", "\u2007": " ", "\u200a": " ", "\u2002": " ", "\u2003": " ",
+                "\u200b": "", "\u2060": "", "\ufeff": "", "\u2011": "-", "\u2010": "-", "\u2012": "-",
+                "\u20ac": r"\texteuro{}", "\u2022": r"\textbullet{}", "\u2026": "...", "\u2122": r"\texttrademark{}",
+                "\u2192": r"$\rightarrow$", "\u2713": "", "\u2714": ""}
+
+
 def tex(s) -> str:
     """Escape untrusted text for LaTeX in a single pass (no command injection possible)."""
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\U00010000-\U0010ffff]", "", str(s or ""))
-    return "".join(_TEX.get(c, c) for c in s)
+    return "".join(_TEX.get(c) or _TEX_UNICODE.get(c, c) for c in s)
 
 
 def tex_url(u: str) -> str | None:
@@ -215,6 +222,18 @@ def generate_form_message(s, job: Job, cv: CVDocument, cfg, keys=None) -> ShortM
     return call_json(user, ShortMessage, cfg, s, keys)
 
 
+def writer_city(applicant: dict) -> str:
+    """Where the letter is written ('Paris, le 26 novembre 2026'): the applicant's own town, from the address's postal
+    code line ('75011 Paris' -> 'Paris'), never the employer's address (a street was once read as the offer's city)."""
+    if (applicant.get("city") or "").strip():
+        return applicant["city"].strip()
+    for line in reversed([x.strip() for x in (applicant.get("address") or "").replace(",", "\n").splitlines() if x.strip()]):
+        m = re.search(r"\b\d{5}\s+([^\d].*)$", line)
+        if m:
+            return re.sub(r"\s+cedex\b.*$", "", m.group(1), flags=re.I).strip()
+    return ""
+
+
 def build_tex(applicant: dict, job: Job, letter: Letter, now: datetime | None = None) -> str:
     now = now or datetime.now()
     a = lambda k: tex(applicant.get(k, ""))
@@ -229,7 +248,7 @@ def build_tex(applicant: dict, job: Job, letter: Letter, now: datetime | None = 
     if job.city:
         rec.append(tex(job.city))
     ref = f" (réf. {tex(job.platform_job_id)})" if job.platform_job_id else ""
-    place = tex(job.city) if job.city else ""
+    place = tex(writer_city(applicant))
     paras = "\n\n".join(tex(p) for p in letter.paragraphs)
     sep = " \\\\ "  # LaTeX line break between lines
     left, right = sep.join(lines), sep.join(rec)
@@ -305,17 +324,60 @@ def compile_tex(path: Path):
     pdf = path.with_suffix(".pdf")
     if r.returncode == 0 and pdf.exists():
         return pdf, "compiled"
-    return None, "latex_compilation_failed:\n" + (r.stdout or r.stderr)[-1500:]
+    first = (r.stdout or r.stderr)[-1500:]
+    # pdflatex refused a character: the same letter with xelatex (any Unicode character, the system's fonts)
+    if shutil.which("xelatex"):
+        src = path.read_text(encoding="utf-8")
+        xe = path.with_name(path.stem + "_xe.tex")
+        xe.write_text(src.replace("\\usepackage[utf8]{inputenc}\n", "").replace("\\usepackage[T1]{fontenc}",
+                                                                                 "\\usepackage{fontspec}"), encoding="utf-8")
+        try:
+            r2 = subprocess.run(["xelatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", xe.name],
+                                cwd=path.parent, capture_output=True, text=True, timeout=120)
+            if r2.returncode == 0 and xe.with_suffix(".pdf").exists():
+                xe.with_suffix(".pdf").replace(pdf)
+                return pdf, "compiled (xelatex)"
+        except subprocess.TimeoutExpired:
+            pass
+    return None, "latex_compilation_failed:\n" + first
 
 
-def save_letter(s, job: Job, cv_name: str, tex_source: str, note="") -> CoverLetter:
-    """Every save creates a new version; earlier versions are never overwritten."""
+def save_letter(s, job: Job, cv_name: str, tex_source: str, note="", letter: "Letter | None" = None) -> CoverLetter:
+    """Every save creates a new version; earlier versions are never overwritten. letter: its text (subject, paragraphs),
+    kept beside it so that it is edited as text, never as LaTeX."""
     v = s.query(CoverLetter).filter_by(job_uid=job.uid).count() + 1
     p = DATA_DIR / "letters" / f"{job.uid}_v{v}.tex"
     p.write_text(tex_source, encoding="utf-8")
+    if letter is not None:
+        p.with_suffix(".json").write_text(letter.model_dump_json(), encoding="utf-8")
     pdf, msg = compile_tex(p)
     cl = CoverLetter(job_uid=job.uid, version=v, cv_name=cv_name, tex_path=str(p), pdf_path=str(pdf) if pdf else None,
                      note=msg if not pdf else note)
     s.add(cl)
     s.commit()
     return cl
+
+
+def letter_text(cl) -> "Letter | None":
+    """The text of a saved letter version (subject, salutation, paragraphs), when it was written as text; else None."""
+    try:
+        return Letter.model_validate_json(Path(cl.tex_path).with_suffix(".json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def ensure_pdf(s, cl) -> "Path | None":
+    """A letter version's PDF: compiled now when an earlier compilation failed (the special spaces fixed since)."""
+    if cl.pdf_path and Path(cl.pdf_path).exists():
+        return Path(cl.pdf_path)
+    tex_path = Path(cl.tex_path)
+    if not tex_path.exists():
+        return None
+    src = tex_path.read_text(encoding="utf-8")
+    clean = "".join(_TEX_UNICODE.get(c, c) for c in src)
+    if clean != src:
+        tex_path.write_text(clean, encoding="utf-8")
+    pdf, msg = compile_tex(tex_path)
+    cl.pdf_path, cl.note = (str(pdf) if pdf else None), (cl.note if pdf else msg)
+    s.commit()
+    return pdf

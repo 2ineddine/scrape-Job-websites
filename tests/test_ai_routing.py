@@ -20,6 +20,29 @@ def test_a_model_giving_unusable_answers_is_paused_after_three_in_a_row(monkeypa
     assert [r[:4] for r in llm.health_report()][0] == ("gemini", "gemini-3.6-flash", 3, 3)
 
 
+def test_additional_provider_keys_are_included_in_the_model_fallback_chain():
+    from jobfinder import llm
+    from jobfinder.store import ENV_KEYS
+
+    cfg = {"auto_models": True, "model": {"provider": "ollama", "model": "llama3.1"}}
+    slots = ("gemini#5", "groq#5", "nvidia#2", "openrouter#4", "cohere#4")
+    keys = {slot: f"test-{slot}" for slot in slots}
+    chain_slots = {slot for _, _, slot in llm.model_chain(cfg, keys)}
+    assert set(slots) <= chain_slots
+    assert {ENV_KEYS[slot] for slot in slots} == {
+        "GEMINI_API_KEY_5", "GROQ_API_KEY_5", "NVIDIA_API_KEY_2", "OPENROUTER_API_KEY_4", "COHERE_API_KEY_4"
+    }
+
+
+def test_fallback_uses_the_fifth_key_after_the_first_four_are_exhausted(monkeypatch):
+    llm, A, s, cfg, keys, calls = _ladder(monkeypatch, {})
+    keys.update({"gemini#3": "g3", "gemini#4": "g4", "gemini#5": "g5"})
+    for slot in ("gemini", "gemini#2", "gemini#3", "gemini#4"):
+        llm._EXHAUSTED[("gemini", "gemini-3.6-flash", slot)] = time.time() + 3600
+    assert llm.call_json("u", A, cfg, s, keys).ok
+    assert calls[0] == ("gemini", "gemini-3.6-flash", "g5")
+
+
 def test_a_good_answer_resets_the_count_of_unusable_ones(monkeypatch):
     answers = iter(["not json", '{"ok": true}', "not json", '{"ok": true}', "not json", '{"ok": true}'])
     llm, A, s, cfg, keys, calls = _ladder(monkeypatch, {})

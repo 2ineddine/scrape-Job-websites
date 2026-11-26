@@ -238,6 +238,23 @@ def test_more_offer_links_are_recognised():
     assert links == ["https://co.fr/fr/jobs/ia-engineer-h-f-1262", "https://co.fr/en-FR/node/23383"]
 
 
+def test_offer_titles_with_other_gender_marks_are_offers():
+    """Sii, 26 Nov 2026: its careers page showed six offers titled '(m/w/x)' (German) at '/en-FR/node/23247'; the mark was
+    not known, no link was taken for an offer, and the AI page reader read the page instead (6 offers, no dates; 40 on
+    24 Nov). The usual German and English marks name an offer as '(H/F)' does."""
+    from jobfinder.crawler import _job_links, _looks_like_job_title
+    for t in ["IT Engineer (m/w/x) Aerospace", "Berechnungsingenieur (m/w/x) Fatigue & Damage Tolerance",
+              "Data Scientist (w/m/x)", "ML Engineer (m/f/d)", "Data Engineer (f/m/x)", "Entwickler (m/w/divers)",
+              "Ingénieur IA (H/F)", "Software Engineer (m/w/d)"]:
+        assert _looks_like_job_title(t), t
+    for t in ["Our values", "Plans m/s 2026", "Download our brochure"]:
+        assert not _looks_like_job_title(t), t
+    html = ('<div class="item-slider-offre-emp"><a href="/en-FR/node/23347"><h3>IT Engineer (m/w/x) Aerospace</h3></a></div>'
+            '<a href="/en-FR/node/12">Our values</a>')
+    assert _job_links(BeautifulSoup(html, "html.parser"), "https://sii-group.com/en-FR/join-us", set()) == \
+        ["https://sii-group.com/en-FR/node/23347"]
+
+
 def test_card_title_behind_a_read_more_button_and_page_title():
     from jobfinder.adapters import _page_title
     from jobfinder.crawler import _card_title
@@ -256,6 +273,22 @@ def test_page_data_offers_get_the_page_links_and_their_job_platform():
     assert jobs[0]["apply_url"].startswith("https://jobs.smartrecruiters.com/OCTOTechnology/")
     jobs = _real_links(jobs, ["https://emploi.co.fr/offers/90901/Ingenieur-FPGA-F-H"])
     assert jobs[0]["url"] == "https://emploi.co.fr/offers/90901/Ingenieur-FPGA-F-H"
+
+
+
+def test_page_data_offers_never_all_take_the_same_link():
+    """IBM (26 Nov 2026): the page data gave '.../careers/JobDetail?jobId=118352', the page links
+    '.../en_US/careers/JobDetail?jobId=118352&source=WEB_Search_NA'. 'JobDetail' is in every link: its 24 offers all took
+    the first one (one wrong address for all, then merged as duplicates). Each takes the link with its own jobId."""
+    from jobfinder.crawler import _real_links
+    ids = ["142086", "118352", "135516"]
+    jobs = [{"url": f"https://careers.ibm.com/careers/JobDetail?jobId={i}", "apply_url": "", "platform_id": "", "title": i}
+            for i in ids]
+    links = [f"https://careers.ibm.com/en_US/careers/JobDetail?jobId={i}&source=WEB_Search_NA" for i in ids]
+    out = _real_links(jobs, links)
+    assert [j["url"] for j in out] == links
+    lone = _real_links([{"url": "https://x.fr/careers/JobDetail?ref=a1", "apply_url": "", "platform_id": ""}], links)
+    assert lone[0]["url"] == "https://x.fr/careers/JobDetail?ref=a1"  # no link names it alone: its own address kept
 
 
 def test_page_text_is_fast_on_deep_pages():
@@ -518,7 +551,20 @@ def test_read_outcome_tells_what_a_reading_gave():
     assert read_outcome(S(), u, "completed", 20, 20, ScanState(announced=154, stopped_by_date=True))[0] == "offers_found"
     mem = type("M", (), {"usual": 300})()
     out, note = read_outcome(S(mem), u, "completed", 3, 3, ScanState())
-    assert out == "partial" and "300" in note and mem.usual == 300  # a bad reading does not become the new normal
+    assert out == "partial" and "300" in note and mem.usual == 152  # a bad reading does not become the new normal...
+    assert read_outcome(S(mem), u, "completed", 290, 290, ScanState())[0] == "offers_found" and mem.usual == 290  # ...one normal one restores it
+
+
+def test_a_website_that_really_shrank_is_flagged_twice_then_taken_as_it_is():
+    """Hi! PARIS, 24-26 Nov 2026: its page now lists 1 open position (59 before). Every scan said '1 offers read, usually
+    about 59: the website may have changed', for ever: a low reading never touched the usual count. Each low reading now
+    halves it: two warnings, then the website is taken as it is."""
+    from jobfinder.adapters import ScanState
+    from jobfinder.scan import read_outcome
+    mem = type("M", (), {"usual": 59})()
+    s = type("S", (), {"get": lambda self, *a: mem, "add": lambda self, x: None})()
+    got = [read_outcome(s, "https://hi-paris.fr/recruitment", "completed", 0, 1, ScanState())[0] for _ in range(4)]
+    assert got == ["partial", "partial", "nothing_in_range", "nothing_in_range"]
 
 
 def test_undated_offer_is_hidden_once_first_seen_before_the_range():
@@ -966,6 +1012,36 @@ def test_sitemap_without_lastmod_stops_after_a_long_run_of_old_offers():
     st = ScanState()
     jobs = [j for pg in crawl_sitemap(f, "https://co.fr/jobs", CFG(), set(), st) for j in pg.jobs]
     assert len(jobs) == 55 and st.stopped_by_date  # 5 recent offers, then 50 old ones in a row: the other 65 are not opened
+
+
+def test_sitemap_stamping_every_offer_with_its_own_making_time_is_read_as_without_lastmod():
+    """jobs.sanofi.com, 26 Nov 2026: all 1,423 offers of its sitemap carry the minute the sitemap was made as 'lastmod'.
+    That date never proves an offer old, and its presence switched off the stop after a long run of old offers: every scan
+    opened 300 job pages (its limit), most of them weeks old. Such a lastmod is now read as no lastmod."""
+    stamp = f"{TODAY}T11:02:26.8484372Z"
+    sm = "".join(f"<url><loc>https://co.fr/jobs/data-scientist-machine-learning-{i}</loc><lastmod>{stamp}</lastmod></url>"
+                 for i in range(120))
+    page = lambda i: (f'<html><head><script type="application/ld+json">{{"@type": "JobPosting", "title": "Data Scientist {i}",'
+                      f'"datePosted": "{TODAY if i < 5 else OLD}", "description": "missions profil candidature"}}</script></head></html>')
+    f = SiteFetcher({"sitemap.xml": sm, "/jobs/data-scientist-machine-learning-": lambda u: page(int(u.rsplit("-", 1)[1]))})
+    st = ScanState()
+    jobs = [j for pg in crawl_sitemap(f, "https://co.fr/jobs", CFG(), set(), st) for j in pg.jobs]
+    assert len(jobs) == 55 and st.stopped_by_date  # 5 recent offers, then 50 old ones in a row: the other 65 are not opened
+    assert [j["title"] for j in jobs[:5]] == [f"Data Scientist {i}" for i in range(5)]  # the sitemap's own order is kept
+
+
+def test_sitemap_with_real_lastmods_still_stops_at_the_first_one_before_the_range():
+    """The rule above leaves a real lastmod alone: offers modified on different days are sorted by it, and the first one
+    modified before the range ends the reading without being opened."""
+    days = [TODAY if i < 5 else OLD for i in range(30)]
+    sm = "".join(f"<url><loc>https://co.fr/jobs/data-scientist-machine-learning-{i}</loc><lastmod>{d}</lastmod></url>"
+                 for i, d in enumerate(days))
+    page = lambda i: (f'<html><head><script type="application/ld+json">{{"@type": "JobPosting", "title": "Data Scientist {i}",'
+                      f'"datePosted": "{days[i]}", "description": "missions profil candidature"}}</script></head></html>')
+    f = SiteFetcher({"sitemap.xml": sm, "/jobs/data-scientist-machine-learning-": lambda u: page(int(u.rsplit("-", 1)[1]))})
+    st = ScanState()
+    jobs = [j for pg in crawl_sitemap(f, "https://co.fr/jobs", CFG(), set(), st) for j in pg.jobs]
+    assert len(jobs) == 5 and st.stopped_by_date
 
 
 def test_only_lab_page_readings_survive_a_wipe(monkeypatch):
@@ -2760,3 +2836,33 @@ def test_a_sitemap_offer_whose_address_is_a_number_is_opened():
     opened = [c for c in f.calls if "/nos-offres/" in c]
     assert opened == ["https://emploi.sncf.com/nos-offres/892312"] and len(jobs) == 1  # the recent one; never the old ones
     # an address that names an offer outside the profile is still not opened ('comptable fournisseurs')
+
+
+def test_a_list_whose_offers_are_all_before_the_range_is_not_read_again_by_the_ai_page_reader(monkeypatch):
+    # Adentis' Hellowork company page on 24 and 26 Nov 2026: its 14 offers ('Publiée le …', real pages
+    # '/fr-fr/emplois/85312976.html') were all before the last 24 hours; the AI page reader then read the same offers again
+    # and gave them invented addresses ('?jboffer=…'), the address the application window then opened (no form there)
+    from jobfinder import browser, crawler, pagereader
+    from datetime import datetime, timedelta
+    from jobfinder.crawler import company_board_page, crawl_source
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    ai_read = []
+    monkeypatch.setattr(pagereader, "read_page", lambda *a, **k: ai_read.append(1) or iter(()))
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: iter(()))
+    me = "https://www.hellowork.com/fr-fr/entreprises/adentis-116378.html"
+    old = (datetime.utcnow() - timedelta(days=40)).strftime("%d/%m/%Y")
+    page = ("<html><h1>Adentis recrute</h1><ul>" + "".join(
+        f'<li><div><a href="/fr-fr/emplois/8531297{i}.html"><h3>Ingénieur Machine Learning {i} H/F</h3></a>'
+        f'<p>Nantes - 44</p><p>Publiée le {old}</p></div></li>' for i in range(4)) +
+        f'</ul><a href="{me}">Adentis</a></html>')
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    st = ScanState()
+    f = F({"entreprises/adentis-116378.html": page})
+    jobs = [j for pg in crawl_source(f, me, {**CFG(), "_keys": {}}, set(), st) for j in pg.jobs]
+    assert jobs == [] and not ai_read  # the list was read: nothing new for the AI page reader
+    assert "+board-page" not in st.platform  # the page naming its own address is not "the company's page on a job board"
+    assert company_board_page(f, me) == ""

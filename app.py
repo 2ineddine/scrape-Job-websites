@@ -523,9 +523,11 @@ def _rows():
         out = []
         for j in s.query(Job).filter(Job.status != "out_of_range").all():
             ti = (j.extra or {}).get("title_info") or {}
+            closed = bool((j.extra or {}).get("closed"))  # its application window found the offer closed
             r = j.relevance_json or {}
             kind = r.get("contract_kind") if r.get("contract_kind") not in (None, "unknown") else (ti.get("training") or ti.get("contract") or "")
-            out.append(dict(uid=j.uid, title=j.title, company=j.employer, location=j.location_original or "",
+            out.append(dict(uid=j.uid, title=f"(closed) {j.title}" if closed else j.title, company=j.employer,
+                            location=j.location_original or "",
                             # ISO text: sorts by date ('not stated' is written in after sorting)
                             published=f"{j.pub_date:%Y-%m-%d}" if j.pub_date else "",
                             online_since=online_for((j.extra or {}).get("first_seen")),
@@ -533,7 +535,7 @@ def _rows():
                             topics=", ".join(r.get("research_topics") or ti.get("topics", [])),
                             relevance=j.relevance_score, match=j.match_score, link=web_link(offer_link(j.url, j.title, j.apply_url)),
                             # the app's own page for the offer, which opens and fills its application at once
-                            fill=f"/results?fill={j.uid}", status=j.status))
+                            fill=None if closed else f"/results?fill={j.uid}", status=j.status, closed=closed))
     return pd.DataFrame(out)
 
 
@@ -553,10 +555,10 @@ def page_results():
     v = df if views[view] is None else df[df.status.isin(views[view])]
     if q:
         v = v[(v.title + " " + v.company.fillna("") + " " + v.topics + " " + v.type).str.lower().str.contains(q.lower(), regex=False)]
-    v = v.sort_values(["match", "relevance", "published"], ascending=False, na_position="last")
+    v = v.sort_values(["closed", "match", "relevance", "published"], ascending=[True, False, False, False], na_position="last")
     v = v.assign(published=v.published.where(v.published != "", "not stated"))
     # up to 20 rows on screen at once; the table scrolls beyond
-    sel = st.dataframe(v.drop(columns=["uid", "status"]), width="stretch", hide_index=True, height=38 + 35 * min(max(len(v), 1), 20),
+    sel = st.dataframe(v.drop(columns=["uid", "status", "closed"]), width="stretch", hide_index=True, height=38 + 35 * min(max(len(v), 1), 20),
                        on_select="rerun", selection_mode="single-row", key="grid",
                        column_config={"title": st.column_config.TextColumn(width="large"),  # the others fit their text
                                       "published": st.column_config.TextColumn(
@@ -709,11 +711,23 @@ def _apply_job(uid, code=""):
             "cv_path": _apply_cv(uid), "letter_path": _apply_letter_pdf(uid), "code": code}
 
 
+def _mark_closed(uid, why):
+    """The application window found the offer closed (its page says so, or its address now leads to the website's home
+    page): kept on the offer, so the Results table says it and offers no 'fill' link any more."""
+    with SessionLocal() as s:
+        j = s.query(Job).filter(Job.uid == uid).first()
+        if j is not None and not (j.extra or {}).get("closed"):
+            j.extra = {**(j.extra or {}), "closed": datetime.now().strftime("%Y-%m-%d"), "closed_why": (why or "")[:300]}
+            s.commit()
+
+
 def _apply_status(uid):
     stt = apply_form.WINDOW.status.get(uid)
     if not stt:
         return
     msg = stt.get("message", "")
+    if stt.get("state") == "gone":
+        _mark_closed(uid, msg)
     show = {"filled": st.success, "nothing": st.info, "no_form": st.warning, "needs_user": st.warning,
             "needs_code": st.warning, "needs_link": st.warning, "wrong_password": st.warning, "blocked": st.warning, "gone": st.warning, "by_email": st.info,
             "error": st.error}.get(stt.get("state"), st.info)
@@ -762,7 +776,24 @@ def _start_fill(s, j, target):
         return
     with st.spinner("Preparing the message for this offer…"):
         st.session_state[f"apply_letter_{j.uid}"] = _apply_letter(s, j)
+    if not os.environ.get("JOBFINDER_APP_URL"):  # started without jobfinder.launch: the app's address as this page has it
+        try:
+            host = st.context.headers.get("Host") or ""
+            if re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\]):\d+", host):
+                apply_form.APP_URL = f"http://{host}"
+        except Exception:
+            pass
     apply_form.WINDOW.open(j.uid, target, _apply_job(j.uid))
+
+
+def _other_browser() -> bool:
+    """The app is shown in a browser the application window cannot use (Firefox, Safari): the applications open in the
+    app's own browser (Chromium) instead, which `python -m jobfinder.launch` also shows the app in."""
+    try:
+        ua = st.context.headers.get("User-Agent") or ""
+    except Exception:
+        return False
+    return bool(ua) and "Chrome/" not in ua and "Chromium/" not in ua
 
 
 def _apply_controls(s, j, link, autostart=False):
@@ -773,6 +804,10 @@ def _apply_controls(s, j, link, autostart=False):
     if not target:
         return
     ok, why = apply_form.can_open_window()
+    closed = (j.extra or {}).get("closed")
+    if closed:
+        st.caption(f"The application window found this offer closed on {closed}: "
+                   f"{(j.extra or {}).get('closed_why') or 'its page is gone.'}")
     x1, x2, x3 = st.columns([2, 1.2, 1.8])
     if x1.button("Open and fill the application", key=f"ap{j.uid}", icon=":material/assignment_turned_in:", width="stretch",
                  disabled=not ok, help=why or ("Opens the application in a browser window of the app on this computer, signs "
@@ -785,6 +820,9 @@ def _apply_controls(s, j, link, autostart=False):
         if not apply_form.WINDOW.status.get(j.uid):
             _start_fill(s, j, target)
     stt = apply_form.WINDOW.status.get(j.uid)
+    if stt and _other_browser() and not apply_form._HIDDEN:
+        st.caption("The application opens in the app's own browser (Chromium), not in this one. To have the app and its "
+                   "applications in the same browser, start it with `python -m jobfinder.launch`.")
     if stt:
         if x2.button("Continue", key=f"af{j.uid}", icon=":material/play_arrow:", width="stretch",
                      help="After you acted in the window: signed in, solved a captcha, ticked a box, opened the next step"):
@@ -817,22 +855,47 @@ def _cv_and_letter(s, j):
             else:
                 try:
                     cv = next(x for x in cvs if x.name == cvn)
-                    cvm.save_letter(s, j, cvn, cvm.build_tex(APPLICANT, j, cvm.generate_letter_content(s, j, cv, run_config(CFG), KEYS)))
+                    letter = cvm.generate_letter_content(s, j, cv, run_config(CFG), KEYS)
+                    cvm.save_letter(s, j, cvn, cvm.build_tex(APPLICANT, j, letter), letter=letter)
                     st.rerun()
                 except llm.AIError as e:
                     st.error(str(e))
         for cl in s.query(CoverLetter).filter_by(job_uid=j.uid).order_by(CoverLetter.version.desc()).all()[:1]:
             if not Path(cl.tex_path).exists():
                 continue  # the letter file was deleted from the disk
-            txt = st.text_area(f"Letter v{cl.version} (LaTeX, editable)", Path(cl.tex_path).read_text(encoding="utf-8"), height=260,
-                               key=f"tx{cl.id}")
-            c1, c2, c3 = st.columns(3)
-            if c1.button("Save as new version", key=f"sv{cl.id}", icon=":material/save:"):
-                cvm.save_letter(s, j, cl.cv_name, txt, "edited")
-                st.rerun()
-            c2.download_button("Download .tex", txt, f"{j.uid}.tex")
-            if cl.pdf_path and Path(cl.pdf_path).exists():
-                c3.download_button("Download PDF", Path(cl.pdf_path).read_bytes(), f"{j.uid}.pdf")
+            pdf = cvm.ensure_pdf(s, cl)
+            name = f"Lettre_{APPLICANT.get('first_name', '')}_{APPLICANT.get('last_name', '')}.pdf".replace(" ", "_")
+            if pdf:
+                c1, c2 = st.columns([1, 3])
+                c1.download_button("Download PDF", pdf.read_bytes(), name, icon=":material/picture_as_pdf:", type="primary",
+                                   key=f"dl{cl.id}", width="stretch")
+                c2.caption(f"Letter v{cl.version} · attached by 'fill' when a form has a letter file field")
+                st.pdf(str(pdf), height=560, key=f"pdf{cl.id}")
+            else:
+                st.warning("The PDF could not be made: " + (cl.note or "")[:300])
+            letter = cvm.letter_text(cl)
+            if letter:  # edited as text, the PDF made again
+                with st.expander("Edit the letter"):
+                    subject = st.text_input("Subject", letter.subject, key=f"sj{cl.id}")
+                    salutation = st.text_input("Greeting", letter.salutation, key=f"sl{cl.id}")
+                    body = st.text_area("Letter (one paragraph per block, a blank line between them)",
+                                        "\n\n".join(letter.paragraphs), height=300, key=f"bd{cl.id}")
+                    if st.button("Save and make the PDF", key=f"sv{cl.id}", icon=":material/save:"):
+                        paras = [x.strip() for x in body.split("\n\n") if x.strip()][:6]
+                        if len(paras) < 2:
+                            st.error("Keep at least two paragraphs (separated by a blank line).")
+                        else:
+                            new = cvm.Letter(subject=subject, salutation=salutation, paragraphs=paras)
+                            cvm.save_letter(s, j, cl.cv_name, cvm.build_tex(APPLICANT, j, new), "edited", letter=new)
+                            st.rerun()
+            with st.expander("Advanced: LaTeX source"):
+                txt = st.text_area(f"Letter v{cl.version} (LaTeX)", Path(cl.tex_path).read_text(encoding="utf-8"), height=260,
+                                   key=f"tx{cl.id}")
+                d1, d2 = st.columns(2)
+                if d1.button("Save as new version", key=f"svt{cl.id}", icon=":material/save:"):
+                    cvm.save_letter(s, j, cl.cv_name, txt, "edited")
+                    st.rerun()
+                d2.download_button("Download .tex", txt, f"{j.uid}.tex", key=f"dt{cl.id}")
 
 
 # =================================================================== page 3: settings (AI model + search profile)
@@ -840,7 +903,7 @@ def settings_ai():
     c["auto_models"] = st.toggle("Switch models automatically", c["auto_models"],
                                  help="Starts with the most capable model. When a limit is reached, the next one takes over.")
     if c["auto_models"]:
-        nth = {"#2": " (second key)", "#3": " (third key)", "#4": " (fourth key)"}
+        nth = {"#2": " (second key)", "#3": " (third key)", "#4": " (fourth key)", "#5": " (fifth key)"}
         order = [f"{i}. {p} / {m}" + nth.get(k[len(p):], "") for i, (p, m, k) in enumerate(llm.model_chain(c, KEYS), 1)]
         st.caption("Order of use: " + " → ".join(order))
     provs = list(c["providers"])
@@ -1015,7 +1078,7 @@ def page_stats():
 
 
 # =================================================================== page 4: what each AI key has left
-QUOTA_SLOTS = ("gemini", "gemini#2", "gemini#3", "gemini#4", "groq", "groq#2", "groq#3", "groq#4", "nvidia", "openrouter", "openrouter#2", "openrouter#3", "cohere", "cohere#2", "cohere#3", "xai")
+QUOTA_SLOTS = ("gemini", "gemini#2", "gemini#3", "gemini#4", "gemini#5", "groq", "groq#2", "groq#3", "groq#4", "groq#5", "nvidia", "nvidia#2", "openrouter", "openrouter#2", "openrouter#3", "openrouter#4", "cohere", "cohere#2", "cohere#3", "cohere#4", "xai")
 PROVIDER_NAME = {"gemini": "Gemini", "groq": "Groq", "nvidia": "NVIDIA NIM", "openrouter": "OpenRouter", "cohere": "Cohere",
                  "xai": "xAI (billed)"}
 COHERE_MONTH = 1000  # Cohere trial keys: 1,000 calls a month
@@ -1064,7 +1127,7 @@ def page_quota():
         if not key:
             continue
         with st.container(border=True, key=f"card_quota_{slot.replace('#', '_')}"):
-            nth = {"#2": " — second key", "#3": " — third key", "#4": " — fourth key"}.get(slot[len(prov):], "")
+            nth = {"#2": " — second key", "#3": " — third key", "#4": " — fourth key", "#5": " — fifth key"}.get(slot[len(prov):], "")
             st.markdown(f"**{PROVIDER_NAME[prov]}**{nth} · `{llm.mask(key)}`")
             entries = {k.split("|", 1)[1]: v for k, v in rec.items() if k.startswith(slot + "|")}
             if prov == "cohere":

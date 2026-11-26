@@ -28,7 +28,7 @@ from .config import PRESET_DAYS, PROFILE_DEFAULT, utcnow
 from .dates import NO_DATE, _cfg_day, merge_dates, reconcile_date, refine_raw_date
 from .llm import AIError, RequestTooLarge, call_json
 from .store import SessionLocal
-from .web import PARSER, UA, AccessError, RobotsRefused, browser_guard, check_url, normalize_url, syntactic_ok
+from .web import PARSER, SCAN_BROWSERS, UA, AccessError, RobotsRefused, browser_guard, check_url, normalize_url, syntactic_ok
 
 # Elements the browser must never click, whatever the AI says (applications, accounts, forms, alerts).
 DENY = re.compile(r"apply|postuler|candidater|sign ?in|log ?in|connexion|se connecter|register|create account|"
@@ -500,7 +500,9 @@ def crawl_ai(f, url, cfg, known, st):
     site_sorted = False  # the AI chose the website's newest-first sort: the scan ends the list at its first old offers
     unfiltered = None  # (url, jobs seen) before the filters: the way back if the filters hide every job
     carry = []  # jobs found in JSON the page downloaded, waiting for the next harvest
-    with sync_playwright() as pw, SessionLocal() as s:
+    # one of the scan's browser places (web.SCAN_BROWSERS), held while this website is read: with 4 websites in
+    # parallel, the AI reader's own browsers took the isolated scan past 1.7 GB (26 Nov 2026)
+    with SCAN_BROWSERS, sync_playwright() as pw, SessionLocal() as s:
         browser = pw.chromium.launch()
         ctx = browser.new_context(user_agent=UA)
         ctx.route("**/*", browser_guard(f))
@@ -674,14 +676,21 @@ def crawl_ai(f, url, cfg, known, st):
 
 # --------------------------------------------------------------------------- full-job reading (used after the crawl)
 class Renderer:
-    """Opens job pages in a real browser (for sites whose text only appears after JavaScript). Started on first use."""
+    """Opens job pages in a real browser (for sites whose text only appears after JavaScript). Started on first use, and
+    started afresh every RENEW_AFTER pages: one browser kept for a whole scan grew from 230 to 500 MB in 35 minutes, and
+    the Python side with it (isolated scan, 26 Nov 2026)."""
+
+    RENEW_AFTER = 40
 
     def __init__(self, cfg, fetcher):
         self.cfg, self.f, self.pw, self.br, self.pg, self.dead = cfg, fetcher, None, None, None, False
+        self.opened = 0  # job pages opened by the current browser
 
     def get(self, url):
         if self.dead:
             return None
+        if self.pg is not None and self.opened >= self.RENEW_AFTER:
+            self.close()
         if self.pg is None:
             try:
                 from playwright.sync_api import sync_playwright
@@ -695,6 +704,7 @@ class Renderer:
                 self.f.note(f"browser not available for full-job reading: {str(e)[:120]}")
                 self.close()
                 return None
+        self.opened += 1
         try:
             return _read_job(self.pg, url, self.f, self.cfg)
         except Exception as e:
@@ -709,6 +719,7 @@ class Renderer:
             except Exception:
                 pass
         self.br = self.pw = self.pg = None
+        self.opened = 0
 
 
 class ThreadedRenderer:

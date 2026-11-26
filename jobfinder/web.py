@@ -221,6 +221,42 @@ _SHARED_SERVERS = re.compile(r"(?:^|\.)wd\d+\.(myworkdayjobs\.com|myworkdaysite\
 # 'HTTP 429 Too Many Requests': the whole server waits (every website on it), the time it asks for ('Retry-After') or
 # _BUSY_WAIT seconds per try, at most _BUSY_MAX
 _BUSY_WAIT, _BUSY_MAX = 30, 120
+# Workday (24 Nov 2026: 9 of its websites failed with HTTP 429 in one scan): every request to it at least WORKDAY_DELAY s
+# apart, all its clusters together; told to slow down, it is asked again up to WORKDAY_RETRIES times, its pause up to 5 min
+WORKDAY_DELAY, WORKDAY_RETRIES, WORKDAY_BUSY_MAX = 2.5, 5, 300
+# 26 Nov 2026: Workday's anti-bot protection (Cloudflare) answered the app's requests with a challenge sent as HTTP 429
+# ('cf-mitigated: challenge') for over 10 minutes while a plain command-line client still got its pages. Waiting and asking
+# again is polite, never a bypass (the challenge is never solved, the client never disguised); but once it has refused
+# every request for WORKDAY_GIVE_UP s in a row, Workday is not asked again for that long: its remaining websites stop at
+# once with the reason, instead of waiting their 20 minutes each, and their second try at the end of the scan asks again
+WORKDAY_GIVE_UP = 600
+_REFUSED, _REFUSED_LOCK = {}, threading.Lock()  # shared server -> [first refusal since its last answer, given up at]
+_GAVE_UP = ("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request for {m} minutes (a challenge, "
+            "never bypassed): not asked again for {m} minutes")
+
+
+def _refused(host, now=None) -> str:
+    """A Workday request refused (HTTP 429): '' while the app keeps asking, the reason once it gives up for a while."""
+    now = now or time.time()
+    with _REFUSED_LOCK:
+        rec = _REFUSED.setdefault(_server(host), [now, 0.0])
+        if now - rec[0] >= WORKDAY_GIVE_UP:
+            rec[1] = now
+            return _GAVE_UP.format(m=WORKDAY_GIVE_UP // 60)
+    return ""
+
+
+def _given_up(host, now=None) -> str:
+    """Workday is being left alone (see WORKDAY_GIVE_UP): the reason, without asking it."""
+    now = now or time.time()
+    with _REFUSED_LOCK:
+        rec = _REFUSED.get(_server(host))
+        return _GAVE_UP.format(m=WORKDAY_GIVE_UP // 60) if rec and rec[1] and now - rec[1] < WORKDAY_GIVE_UP else ""
+
+
+def _answered(host):
+    with _REFUSED_LOCK:
+        _REFUSED.pop(_server(host), None)
 
 
 def _server(host: str) -> str:
@@ -234,7 +270,7 @@ def _busy(host, retry_after, attempt) -> float:
         wait = float(retry_after)
     except (TypeError, ValueError):
         wait = _BUSY_WAIT * (attempt + 1)
-    wait = min(max(wait, 1.0), _BUSY_MAX)
+    wait = min(max(wait, 1.0), WORKDAY_BUSY_MAX if _SHARED_SERVERS.search(host or "") else _BUSY_MAX)
     with _PACE_LOCK:
         key = _server(host)
         _PACE[key] = max(_PACE.get(key, 0.0), time.time() + wait)
@@ -278,6 +314,8 @@ class Fetcher:
 
     def _wait(self, host, asked=0.0):
         key, delay = _server(host), max(self.cfg["delay"], asked)
+        if _SHARED_SERVERS.search(host or ""):
+            delay = max(delay, WORKDAY_DELAY)
         with _PACE_LOCK:  # book the next free slot of this server, then wait for it outside the lock
             now = time.time()
             slot = max(now, _PACE.get(key, 0.0) + delay)  # a pause the server asked for (HTTP 429) is kept even without delay
@@ -322,7 +360,10 @@ class Fetcher:
         gone = self._gone(method, url)
         if gone:
             raise ConnectionError(gone)
-        for attempt in range(self.cfg["retries"] + 1):
+        wd = bool(_SHARED_SERVERS.search(urlparse(url).hostname or ""))
+        if wd and _given_up(urlparse(url).hostname):
+            raise AccessError(_given_up(urlparse(url).hostname))
+        for attempt in range((max(self.cfg["retries"], WORKDAY_RETRIES) if wd else self.cfg["retries"]) + 1):
             cur = url
             try:
                 for _ in range(6):  # manual redirects, each hop re-validated (SSRF)
@@ -349,9 +390,18 @@ class Fetcher:
                 # 999 is the non-standard 'request denied' of Workday and LinkedIn when they limit a reader
                 if r.status_code in (401, 403, 406, 999) or challenge or refused:
                     raise AccessError(f"access_restricted: HTTP {r.status_code} / anti-bot page - inspect manually")
-                if r.status_code == 429 and attempt < self.cfg["retries"]:
+                tries = WORKDAY_RETRIES if _SHARED_SERVERS.search(urlparse(cur).hostname or "") else self.cfg["retries"]
+                shared = bool(_SHARED_SERVERS.search(urlparse(cur).hostname or ""))
+                if r.status_code == 429 and shared:
+                    gave_up = _refused(urlparse(cur).hostname)
+                    if gave_up:
+                        self.note(gave_up.replace("access_restricted: HTTP 429 - ", ""))
+                        raise AccessError(gave_up)
+                if r.status_code == 429 and attempt < tries:
                     wait = _busy(urlparse(cur).hostname, r.headers.get("Retry-After"), attempt)
-                    self.note(f"{_server(urlparse(cur).hostname)} asks to slow down (HTTP 429): its next requests wait {wait:.0f} s")
+                    how = ("its anti-bot protection holds the app's requests (HTTP 429 challenge)"
+                           if (r.headers.get("cf-mitigated") or "").lower() == "challenge" else "asks to slow down (HTTP 429)")
+                    self.note(f"{_server(urlparse(cur).hostname)} {how}: its next requests wait {wait:.0f} s")
                     continue  # the wait itself is booked on the server: _wait() keeps it, for this website and the others
                 if r.status_code in (500, 502, 503, 504) and attempt < self.cfg["retries"]:
                     time.sleep(min(2 ** attempt * 2, 20))
@@ -361,6 +411,8 @@ class Fetcher:
                 if "charset" not in (r.headers.get("content-type") or "").lower() and r.encoding in (None, "ISO-8859-1"):
                     r.encoding = r.apparent_encoding or "utf-8"  # no charset sent: guess from the bytes, not latin-1
                 self.strikes.pop((urlparse(url).hostname or "").lower(), None)  # the server answers: its count starts again
+                if shared and r.status_code < 400:
+                    _answered(urlparse(cur).hostname)
                 return r
             except requests.exceptions.SSLError as e:
                 # a certificate that does not verify is the website's own fault: final. Any other failure of the secure
@@ -380,6 +432,11 @@ class Fetcher:
 
 
 _DATA_REQUESTS = ("document", "xhr", "fetch")
+
+# the browsers a scan's website readers may hold at once (list rendering, the AI browser reader): each costs ~500 MB.
+# Before 26 Nov 2026 the AI reader took none of these places: 4 websites in parallel could hold 4-6 browsers, and the
+# isolated full scan went past 1.7 GB (the user's PC: 7.5 GB, about 2 GB free beside the browser and editor)
+SCAN_BROWSERS = threading.Semaphore(2)
 
 
 # advertising, analytics and tracking services a career page calls (the 40 that robots.txt kept out of the browser on

@@ -1258,6 +1258,72 @@ def _rmk_france(f, url, cfg):
     return filtered
 
 
+_UNIFY_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})$")
+_UNIFY_MARK = re.compile(r"searchresultsunify|services/recruiting/v1", re.I)
+
+
+def _unify_date(v, locale):
+    """'11/24/26' in the site's language: month first in American English, day first elsewhere -> '2026-11-24'."""
+    m = _UNIFY_DATE.match((v or "").strip())
+    if not m:
+        return v or ""
+    a, b, y = (int(x) for x in m.groups())
+    mon, day = (a, b) if locale.lower().startswith("en_us") else (b, a)
+    y += 2000 if y < 100 else 0
+    return f"{y:04d}-{mon:02d}-{day:02d}" if 1 <= mon <= 12 and 1 <= day <= 31 else v
+
+
+def crawl_rmk_unify(f, url, cfg, known, st):
+    """SAP SuccessFactors' newer career sites ('Unify': Worldline, 26 Nov 2026): no job table in the page, a script builds
+    the list from the site's own search (POST /services/recruiting/v1/jobs, 10 offers a page, newest first with sortBy
+    'date'). Its location search 'France' is used when it finds offers."""
+    p = urlparse(url)
+    origin, q = f"{p.scheme}://{p.netloc}", dict(parse_qsl(p.query))
+    locale = q.get("locale") or "en_US"
+    api = origin + "/services/recruiting/v1/jobs"
+    body = {"locale": locale, "pageNumber": 0, "sortBy": "date", "keywords": q.get("q", ""), "location": q.get("locationsearch", ""),
+            "facetFilters": {}, "brand": "", "skills": [], "categoryId": 0, "alertId": "", "rcmCandidateId": ""}
+    if _wants_france(cfg) and not body["location"]:
+        try:
+            if (f.post_json(api, {**body, "location": "France"}).json() or {}).get("totalJobs"):
+                body["location"] = "France"
+                f.note("successfactors: the website's location search 'France' is applied")
+        except AccessError:
+            raise
+        except Exception:
+            pass
+    budget, seen, size = _Budget(cfg, st), set(), 0
+    for n in range(cfg["max_pages"]):
+        data = f.post_json(api, {**body, "pageNumber": n}).json() or {}
+        rows, total = data.get("jobSearchResult") or [], data.get("totalJobs") or 0
+        size = size or len(rows)  # the site's page size (10), from its first page
+        jobs = []
+        for row in rows:
+            r = row.get("response") or {}
+            if not r.get("id"):
+                continue
+            slug = r.get("unifiedUrlTitle") or r.get("urlTitle") or "job"
+            # its language when the website names one (Worldline: '…/306022-fr_FR/'); none named, the website's own link:
+            # its brand's path, no language (Greiner, 26 Nov 2026: '/GPI/job/…/1378473255/'; '…/1378473255-en_US/' opens
+            # 'You can't view this job because it's not available at this time')
+            lang, brand = (r.get("supportedLocales") or [""])[0], (r.get("brandUrl") or "").strip("/")
+            u = f"{origin}/job/{slug}/{r['id']}-{lang}/" if lang else \
+                f"{origin}/{brand + '/' if brand and brand != 'default' else ''}job/{slug}/{r['id']}/"
+            if u in seen:
+                continue
+            seen.add(u)
+            raw = _raw(r.get("unifiedStandardTitle") or slug.replace("-", " "), u,
+                       location=" ; ".join(x.strip() for x in r.get("jobLocationShort") or [] if x.strip()),
+                       employment_type=", ".join(r.get("jobContract") or []), platform_id=str(r["id"]), conf=0.85,
+                       provenance="successfactors-api",
+                       **_date(_unify_date(r.get("unifiedStandardStart"), locale), "successfactors api posting date", 0.85))
+            jobs.append(_open_detail(f, cfg, raw, budget) if u not in known else raw)
+        yield Page(f"pageNumber={n}", api, jobs, total=-(-total // max(size, 1)) if total else None, sorted=True)
+        if not rows or (n + 1) * size >= total:
+            return
+    st.truncated = True
+
+
 def crawl_successfactors(f, url, cfg, known, st):
     url = _rmk_france(f, url, cfg)
     page_url, budget, n, seen = _rmk_list(url), _Budget(cfg, st), 0, set()
@@ -1266,6 +1332,9 @@ def crawl_successfactors(f, url, cfg, known, st):
         soup = BeautifulSoup(r.text, PARSER)
         df = _dayfirst(soup)
         rows = soup.select("tr.data-row") or soup.select("li.job-tile, div.job-tile")
+        if not rows and not n and _UNIFY_MARK.search(r.text):
+            yield from crawl_rmk_unify(f, url, cfg, known, st)  # the newer career site: its list comes from its search
+            return
         jobs = []
         for row in rows:
             a = row.select_one("a.jobTitle-link") or row.select_one("a[href*='/job/']")

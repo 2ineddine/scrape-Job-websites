@@ -444,7 +444,7 @@ def model_chain(cfg, keys=None) -> list:
     if not cfg.get("auto_models"):
         return [own]
     gone = _gone()
-    chain = [(p, m, slot) for p, m in LADDER for slot in (p, f"{p}#2", f"{p}#3", f"{p}#4") if get_key(slot, keys) and f"{slot}|{m}" not in gone]
+    chain = [(p, m, slot) for p, m in LADDER for slot in (p, f"{p}#2", f"{p}#3", f"{p}#4", f"{p}#5") if get_key(slot, keys) and f"{slot}|{m}" not in gone]
     if own not in chain and (t["provider"] not in PAID or get_key(t["provider"], keys)):
         chain.append(own)
     return chain or [own]

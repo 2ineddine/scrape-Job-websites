@@ -8,7 +8,6 @@ Order for every website (crawl_source):
 from __future__ import annotations
 
 import re
-import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -23,7 +22,7 @@ from .sitefilters import filtered_url, with_own_filters
 from .dates import _UPDATE_WORDS, _dayfirst, parse_date, text_publication_date
 from .config import HW_KEYWORDS_URL, utcnow
 from .urlclean import JOB_BOARDS, is_job_board
-from .web import PARSER, UA, AccessError, RobotsRefused, browser_guard, check_url, norm, normalize_url, syntactic_ok
+from .web import PARSER, SCAN_BROWSERS, UA, AccessError, RobotsRefused, browser_guard, check_url, norm, normalize_url, syntactic_ok
 
 # job platforms: their offer links count on a company's page whatever their address. Every platform the app reads must be
 # here: Inserm's page lists its 152 offers on its Softy board, and without 'softy.pro' the app kept none (17 Nov 2026)
@@ -33,8 +32,10 @@ _ATS_HOSTS = ("greenhouse", "lever.co", "ashby", "smartrecruiters", "myworkdayjo
               "join.com")
 
 
-_GENDER = re.compile(r"[(\[]?\b(?:h\s*/\s*f|f\s*/\s*h|m\s*/\s*f|f\s*/\s*m|h\s*/\s*f\s*/\s*[xn]|f\s*/\s*h\s*/\s*[xn]|"
-                     r"m\s*/\s*w\s*/\s*d|w\s*/\s*m\s*/\s*d|all genders)\b[)\]]?", re.I)
+# (H/F), (F/H), (M/F), and the three-letter marks: (H/F/X), (m/w/d), (m/w/x) (Sii's German offers, 26 Nov 2026), (m/f/d),
+# (f/m/x), (m/w/divers)
+_GENDER = re.compile(r"[(\[]?\b(?:h\s*/\s*f|f\s*/\s*h|m\s*/\s*f|f\s*/\s*m|"
+                     r"[hfmw]\s*/\s*[hfmw]\s*/\s*(?:[xnd]|div(?:ers)?)|all genders)\b[)\]]?", re.I)
 _CONTRACT = re.compile(r"\b(?:cdi|cdd|stage|stagiaire|internship|intern|alternance|apprenti\w*|th[eè]se|phd|post-?doc\w*|"
                        r"vie|freelance)\b", re.I)
 
@@ -141,7 +142,7 @@ _COOKIE_OK = re.compile(r"^\s*(tout accepter|accepter( tout| et fermer)?|j'accep
 _MORE_CONTROL = re.compile(r"load more|show more|voir plus|charger plus|afficher plus|plus d'offres|plus d’offres|more jobs|"
                            r"plus de r[ée]sultats", re.I)
 _NEXT_CONTROL = re.compile(r"^\s*(?:suivant(?:e)?|page suivante|next(?: page)?)\s*[→›»>]?\s*$|^\s*[›»→]\s*$", re.I)
-_BROWSERS = threading.Semaphore(2)  # many browsers at once on a small machine miss the data a page downloads late (IBM: 1 offer of 29)
+_BROWSERS = SCAN_BROWSERS  # shared with the AI reader; many browsers at once also miss data a page downloads late (IBM: 1 of 29)
 
 
 def render_js(f, url, cfg):
@@ -175,13 +176,19 @@ def render_js(f, url, cfg):
                 pg.wait_for_load_state("networkidle", timeout=8000)
             except Exception:
                 pass
-            try:  # a cookie banner often covers the list and its buttons
-                ok = pg.get_by_role("button", name=_COOKIE_OK)
-                if not ok.count():  # its accessible name differs from what it shows (Crédit Mutuel's 'Accepter')
-                    ok = pg.locator("button, [role=button]").filter(has_text=_COOKIE_OK)
-                if ok.count() and ok.first.is_visible():
-                    ok.first.click(timeout=3000)
+            try:  # a cookie banner often covers the list and its buttons: its optional cookies are refused, as the
+                # application window does ('Tout refuser': Groupama's banner covered its 'Suivant →', 26 Nov 2026), else
+                # its only choice is pressed ('Accepter', 'OK')
+                from .apply import refuse_cookies  # imported late: the application module is not needed otherwise
+                if refuse_cookies(pg):
                     pg.wait_for_timeout(800)
+                else:
+                    ok = pg.get_by_role("button", name=_COOKIE_OK)
+                    if not ok.count():  # its accessible name differs from what it shows (Crédit Mutuel's 'Accepter')
+                        ok = pg.locator("button, [role=button]").filter(has_text=_COOKIE_OK)
+                    if ok.count() and ok.first.is_visible():
+                        ok.first.click(timeout=3000)
+                        pg.wait_for_timeout(800)
             except Exception:
                 pass
             # cfg['_more_clicks'] > 8: the list announces far more offers than it shows (Crédit Mutuel: 15 of 523, more with
@@ -550,12 +557,17 @@ def _real_links(jobs, links):
     """Page data often gives a bare slug or id ('Ingenieur-FPGA-F-H', 90901): the page's own link that contains it
     ('/offers/90901/Ingenieur-FPGA-F-H') is the real address of the offer."""
     have = set(links)
+    words = {lk: urlparse(lk).path.split("/") + [v for _, v in parse_qsl(urlparse(lk).query)] for lk in links}
     for j in jobs:
         if normalize_url(j["url"]) in have:
             continue
-        keys = [k for k in (urlparse(j["url"]).path.rstrip("/").rsplit("/", 1)[-1], str(j.get("platform_id") or ""))
-                if len(k) >= 4]
-        hit = next((lk for k in keys for lk in links if k in urlparse(lk).path.split("/")), None)
+        u = urlparse(j["url"])
+        keys = [k for k in (u.path.rstrip("/").rsplit("/", 1)[-1], str(j.get("platform_id") or ""),
+                            *(v for _, v in parse_qsl(u.query))) if len(k) >= 4]
+        # only a key that names ONE link: IBM (26 Nov 2026) gave '.../careers/JobDetail?jobId=118352' for links
+        # '.../en_US/careers/JobDetail?jobId=118352&source=...': 'JobDetail' is in every link, and its 24 offers all
+        # took the first one; the jobId names one
+        hit = next((m[0] for k in keys for m in [[lk for lk in links if k in words[lk]]] if len(m) == 1), None)
         if hit:
             if j.get("apply_url") == j["url"]:
                 j["apply_url"] = hit
@@ -882,11 +894,26 @@ def _slug_title(u):
 _SITEMAP_OLD_RUN = 50
 
 
+def _stamp(lastmod):
+    """A sitemap 'lastmod' -> the gate's (date, confidence, text)."""
+    d, c = parse_date(lastmod) if lastmod else (None, 0.0)
+    return d, max(c, 0.9), lastmod
+
+
 def crawl_sitemap(f, url, cfg, known, st):
     """The jobs a list does not let the crawler page through, from the sitemap: newest 'lastmod' first. An offer cannot be
     published after its last modification, so a lastmod older than the range proves the offer too old (never opened)."""
     gate, details, seen, batch = cfg.get("_gate"), 0, set(known), []
-    entries = sorted(sitemap_jobs(f, url), key=lambda e: e[1], reverse=True)
+    entries = sitemap_jobs(f, url)
+    top, n = (Counter(lm[:10] for _, lm in entries if lm).most_common(1) or [("", 0)])[0]
+    if gate and len(entries) >= 20 and n >= 0.9 * len(entries) and gate(*_stamp(top)) is not False:
+        # one RECENT day for (nearly) every offer: the day the sitemap was made, not the offers' (jobs.sanofi.com, 26 Nov
+        # 2026: 1,423 offers, one minute). It never proves an offer old, and it switched off the stop after a run of old
+        # offers: 300 pages opened each scan. One OLD day for nearly all (SNCF) is a real date: it still ends the reading
+        f.note(f"sitemap: its offers all carry the same recent 'lastmod' ({top}): the date it was made, not theirs; "
+               "its own order is kept")
+        entries = [(u, "") for u, _ in entries]
+    entries = sorted(entries, key=lambda e: e[1], reverse=True)
     f.note(f"sitemap: {len(entries)} job pages listed")
     out, old_run = 0, 0  # old_run: offers opened in a row whose own date is older than the range
     for u, lastmod in entries:
@@ -1026,6 +1053,28 @@ def _list_page(soup, url):
 _CAREER_LINK = re.compile(r"carri[eè]re|career|recrut|emploi|\bjobs?\b|offres|nous rejoindre|join us|rejoignez", re.I)
 
 
+# a careers sub-site whose home page is the job list (Quobly, 26 Nov 2026: /careers gone, 'careers.quobly.io' linked)
+_CAREER_HOST = re.compile(r"(?:careers?|jobs?|recrutement|recrute|emplois?|talents?|join|carrieres?)\.", re.I)
+
+
+# a company's own page on a job board the app reads (never one that refuses automated readers: WTTJ, Jobteaser, Indeed)
+_BOARD_PAGE = re.compile(r"https?://(?:www\.)?(?:hellowork\.com/fr-fr/entreprises/[\w-]+\.html|[\w-]+\.welcomekit\.co/?|"
+                         r"jobs\.stationf\.co/companies/[\w-]+)", re.I)
+
+
+def company_board_page(f, url) -> str:
+    """The company's page on a job board the app reads, linked from its career page (one link, a single company)."""
+    try:
+        html = f.get(url).text
+    except Exception:
+        return ""
+    # never the page itself: a Hellowork company page names its own address (Adentis, 26 Nov 2026: read twice)
+    me = normalize_url(url).rstrip("/").split("://", 1)[-1].removeprefix("www.")
+    found = list(dict.fromkeys(m.group(0).rstrip("/") for m in _BOARD_PAGE.finditer(html)
+                               if normalize_url(m.group(0)).rstrip("/").split("://", 1)[-1].removeprefix("www.") != me))
+    return found[0] if len(found) == 1 else ""
+
+
 def suggest_page(f, url):
     """A dead career page: the website's home page usually links its new address. Only a suggestion, for the user to check."""
     p = urlparse(url)
@@ -1038,7 +1087,8 @@ def suggest_page(f, url):
     for a in soup.find_all("a", href=True):
         u = normalize_url(urljoin(home, a["href"]))
         if (_CAREER_LINK.search(a.get_text(" ", strip=True)) or _CAREER_LINK.search(urlparse(u).path.replace("-", " "))) \
-                and (urlparse(u).hostname or "").endswith(site) and u != normalize_url(url) and urlparse(u).path.strip("/") and syntactic_ok(u):
+                and (urlparse(u).hostname or "").endswith(site) and u != normalize_url(url) and syntactic_ok(u) \
+                and (urlparse(u).path.strip("/") or _CAREER_HOST.match(urlparse(u).hostname or "")):
             try:
                 if f.robots_ok(u) and not _error_page(BeautifulSoup(f.get(u).text, PARSER)):
                     return u
@@ -1590,6 +1640,16 @@ def _crawl_source(f, url, cfg, known, st):
             for pg in crawl_sitemap(f, url, cfg, set(known) | got, st):
                 found += len(pg.jobs)
                 yield pg
+        if found == 0 and "+board-page" not in st.platform:
+            # the company's career page shows no offer but links its page on a job board the app reads (Synchrone, 26 Nov
+            # 2026: 'hellowork.com/fr-fr/entreprises/synchrone-100336.html'): that page is read
+            ext = company_board_page(f, url)
+            if ext:
+                f.note(f"the page shows no offer but links the company's offers on a job board: reading {ext}")
+                st.platform += "+board-page"
+                for pg in crawl_generic(f, ext, cfg, known, st):
+                    found += len(pg.jobs)
+                    yield pg
         if found == 0:  # a page that loads its jobs from a job board without naming the board
             board = None if _board_host(url) else guess_board(f, url) or (lambda b: b[:2] if b else None)(find_board(f, url))
             if board:
@@ -1611,7 +1671,10 @@ def _crawl_source(f, url, cfg, known, st):
         from .browser import crawl_ai  # imported late: needs Playwright and the AI model
         yield from crawl_ai(f, url, cfg, set(known) | got, st)
         return
-    if found == 0 and mode == "auto" and cfg.get("_keys") is not None:  # offers written on the page itself (lab pages)
+    # offers written on the page itself (lab pages). Not when the list was read and its offers, with their own pages, were all
+    # before the date range: the AI page reader only met them again and gave them invented addresses ('?jboffer=' in place of
+    # Hellowork's '/fr-fr/emplois/85312976.html': Adentis on 24 and 26 Nov 2026, one AI call per scan for nothing)
+    if found == 0 and mode == "auto" and cfg.get("_keys") is not None and not listed_out:
         from .pagereader import read_page
         try:
             ai = [j for pg in read_page(f, url, cfg, known, st) for j in pg.jobs]

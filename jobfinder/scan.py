@@ -399,6 +399,9 @@ def read_outcome(s, url, status, found, listed, st):
     if whole:
         if mem and mem.usual >= 20 and listed < mem.usual * 0.2 and not note:
             outcome, note = "partial", f"{listed} offers read, usually about {mem.usual}: the website may have changed"
+            # halved by each low reading: a website that really shrank (Hi! PARIS, 59 -> 1, 26 Nov 2026) is flagged twice,
+            # then taken as it is; one bad reading is undone by the next normal one (max below)
+            mem.usual = round((mem.usual + listed) / 2)
         elif listed:  # one bad reading must not become the new normal
             if mem:
                 mem.usual = max(listed, round(mem.usual * 0.7 + listed * 0.3))
@@ -427,6 +430,8 @@ def health_note(s, src, preset):
         note = f"{listed} offers on its lists, {mem.last_listed} on {when}: the website may have changed"
     if status != "partially_completed":
         mem.last_status, mem.last_scan, mem.last_listed, mem.last_preset = status, utcnow(), listed, preset
+    if getattr(src, "platform", ""):
+        mem.last_platform = src.platform[:80]  # the next scan knows it before reading (workday_sites)
     return note
 
 
@@ -632,6 +637,23 @@ def scan_source(sid, cfg, fetcher, prog, t0):
 MERGE_EVERY = 120  # seconds: the duplicates are merged this often while websites are read, then once all are read
 
 
+_WORKDAY_HOST = re.compile(r"(?:^|\.)myworkday(?:jobs|site)\.com$")
+
+
+def workday_sites(s, source_ids) -> set:
+    """The websites read through Workday (their address, or the platform found at an earlier scan: Accenture's own page).
+    24-26 Nov 2026: Workday paces all its websites together (HTTP 429, pauses of 30-120 s); read four at a time, each got a
+    quarter of that pace and stopped at its 20-minute limit with its offers half read (Sanofi). One at a time, in a lane
+    of their own beside the other websites, each gets the whole pace for its 20 minutes."""
+    out = set()
+    for x in s.query(Source).filter(Source.id.in_(list(source_ids))):
+        mem = s.get(SiteMemory, x.url)  # the websites are loaded again each session: the platform is remembered there
+        platform = x.platform or (mem.last_platform if mem else "") or ""
+        if _WORKDAY_HOST.search(urlparse(x.url or "").hostname or "") or "workday" in platform.split("->")[0]:
+            out.add(x.id)
+    return out
+
+
 def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
     """Crawl every page of every source and apply the date / France / title filters to each website as soon as it is read.
     then(prog, feed): the AI analysis. It starts with the scan and receives each website's remaining offers through `feed`
@@ -738,15 +760,24 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         prog.say("the AI analyses each website's offers as soon as the website is read")
     if before:  # a resumed scan: the offers of the websites read before, not analysed yet, are filtered and analysed first
         filters.submit(hand_over_safe, before)
+    with SessionLocal() as s:  # Workday's websites: one at a time, in their own lane (see workday_sites)
+        wd_ids = workday_sites(s, source_ids)
+
+    def both(ex, wx, fn, ids):
+        lane = wx.map(fn, [i for i in ids if i in wd_ids])  # started first, read while the others are
+        list(ex.map(fn, [i for i in ids if i not in wd_ids]))
+        list(lane)
+
     try:
         try:  # the reading; whatever happens in it, the closing steps below still run (17 Nov 2026)
-            with ThreadPoolExecutor(max_workers=int(cfg["parallel_sites"])) as ex:
-                list(ex.map(one, source_ids))
+            with ThreadPoolExecutor(max_workers=int(cfg["parallel_sites"])) as ex, \
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="workday") as wx:
+                both(ex, wx, one, source_ids)
                 with SessionLocal() as s:
                     todo = [x.id for x in s.query(Source).filter(Source.id.in_(source_ids), Source.status.in_(["failed", "blocked"]))
                             if _RETRY.search(x.last_error or "")]
                 prog.say(f"second try for {len(todo)} websites")
-                list(ex.map(again, todo))
+                both(ex, wx, again, todo)
                 with SessionLocal() as s:
                     dead = [x.id for x in s.query(Source).filter(Source.id.in_(source_ids), Source.status == "failed")
                             if re.search(r"HTTP (404|410|5\d\d)", x.last_error or "")]

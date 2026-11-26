@@ -11,3 +11,5 @@ def _no_gone_models(monkeypatch):
     monkeypatch.setattr(llm, "note_quota", lambda *a, **k: None)  # never the real quota record
     from jobfinder import adapters
     monkeypatch.setattr(adapters, "save_jobspipe_credits", lambda meta: None)
+    from jobfinder import web
+    monkeypatch.setattr(web, "_REFUSED", {})  # Workday's refusals of one test never count in the next

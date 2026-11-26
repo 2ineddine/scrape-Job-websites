@@ -22,6 +22,7 @@ import secrets
 import string
 import sys
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
@@ -366,8 +367,15 @@ _COLLECT = r"""() => {
                   up,
                   formFile: submits ? !!form.querySelector('input[type=file]') : false});
   }
-  const captcha = !!document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], ' +
-                                           '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]');
+  // a captcha the user must solve: a widget on screen. Never reCAPTCHA's invisible badge ('size=invisible', the corner
+  // logo: Parrot, 26 Nov 2026) nor a button that carries it ('<button class="g-recaptcha" data-sitekey>')
+  const captcha = [...document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], ' +
+                                                '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]')].some(el => {
+    if (/size=invisible/.test(el.getAttribute('src') || '') || el.getAttribute('data-size') === 'invisible') return false;
+    if (el.closest('.grecaptcha-badge') || /^(BUTTON|INPUT|A|FORM)$/.test(el.tagName)) return false;
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 30 && r.height > 30 && cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+  });
   return {fields, buttons, files, captcha, title: document.title || '', uploads: all('input[type=file]').length,
           heading: textOf(document.querySelector('h1')).slice(0, 160),
           mails: (() => { const t = document.body ? document.body.innerText || '' : '', out = [];
@@ -389,7 +397,10 @@ _APPLY = re.compile(r"^\s*(?:je (?:postule|candidate)|postule[rz]|candidate[rz]|
                     r"faire acte de candidature|jetzt bewerben|bewerben|online bewerben|postular|aplicar|inscribirse|"
                     r"candidatar(?:se)?|candidati|candidatura)(?:\s+\S+){0,4}\s*[→›»>]?\s*$", re.I)
 # the phrase anywhere in a short button ('S'inscrire et postuler à cette offre', Chronopost)
+# ('PROPOSER SA CANDIDATURE OU DEMANDER DES RENSEIGNEMENTS': LURPA's lab page, 26 Nov 2026 - found by an AI reading on 22 Nov,
+# not on 26 Nov: the app's own rules now know it)
 _APPLY_PHRASE = re.compile(r"postuler (?:[àa] )?(?:cette|l'|l’)\s?offre|candidater (?:[àa] )?cette offre|"
+                           r"proposer (?:sa|ma|votre|une) candidature|"
                            r"apply (?:to|for) this (?:job|offer|position|role|vacancy)", re.I)
 _APPLY_HINT = re.compile(r"showformoverlay|apply[-_]?(?:button|btn|now|link|cta)|\bapply\b|adventurebutton|"
                          r"postuler|candidater|job-?apply", re.I)
@@ -540,6 +551,13 @@ _GONE = re.compile(r"\b404\b|page (?:not found|introuvable|non trouv[ée]e)|n'ex
                    r"(?:offre|annonce|poste|job|position|vacancy)s? (?:is no longer|has expired|a expir[ée]|expir[ée]e?|"
                    r"not found|introuvable|d[ée]j[aà] pourvue?)|no longer (?:available|accepting applications|exists)|"
                    r"has been (?:filled|closed|removed)|a [ée]t[ée] (?:pourvue?|supprim[ée]e?|cl[ôo]tur[ée]e?)", re.I)
+# said in the page's text, not its title (SuccessFactors, Greiner on 26 Nov 2026: 'You can't view this job because it's not
+# available at this time'): only on a page that holds little, and only these plain sentences
+_GONE_BODY = re.compile(r"(?:can.?t|cannot|unable to) view this (?:job|offer|position|posting)|(?:this|the) (?:job|offer|position|"
+                        r"posting|vacancy) is (?:not|no longer) available|cette (?:offre|annonce) n.est (?:pas|plus) disponible|"
+                        r"(?:this|the) (?:job|offer|position|posting) (?:has|have) (?:expired|been closed)", re.I)
+_HOME_PATH = re.compile(r"^/(?:(?:fr|en|de|fr-fr|en-us|en-gb)/?)?(?:accueil|home|index|default|welcome)?"
+                        r"(?:\.(?:aspx|html?|php|jsp))?/?$", re.I)
 _BLOCKED = re.compile(r"acc[eè]s (?:temporairement )?(?:restreint|refus[ée]|bloqu[ée]|interdit)|access (?:temporarily )?"
                       r"(?:restricted|denied|blocked|forbidden)|unusual traffic|trafic inhabituel|request (?:was |has been )?"
                       r"blocked|you have been blocked|vous avez [ée]t[ée] bloqu|attention required|\b403\b\W{0,3}forbidden|"
@@ -676,8 +694,9 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
                 d, ph = _dt.date.today(), _text(f).lower()
                 value = d.isoformat() if f["type"] == "date" or "yyyy-mm-dd" in ph else \
                     d.strftime("%m/%d/%Y") if re.search(r"mm/dd", ph) else d.strftime("%d/%m/%Y")
-        if kind == "salary" and value and f["tag"] != "select" and f["type"] not in ("number", "radio"):
-            value = f"{int(value):,} € brut annuel".replace(",", " ")
+        if kind == "salary" and value and f["tag"] != "select" and f["type"] not in ("number", "radio") and not re.search(
+                r"chiffres|digits|numbers? only|nombre entier|sans unite|uniquement (?:la valeur|des chiffres)|numeric", asked):
+            value = f"{int(value):,} € brut annuel".replace(",", " ")  # (a field asking digits only gets the number)
         if not value:
             continue
         el = frame.locator(f'[data-jf="{f["id"]}"]')
@@ -950,12 +969,49 @@ def _save_accounts(d: dict, path=None):
     p.chmod(0o600)  # this computer's user only
 
 
+# words of a website's address that say nothing of the company ('akka-cand.talent-soft.com' is Akkodis, 'talent-soft' is not)
+_GENERIC_WORDS = {"www", "com", "fr", "eu", "net", "org", "io", "co", "jobs", "job", "career", "careers", "carriere", "carrieres",
+                  "cand", "candidat", "candidats", "recrute", "recrutement", "recruitment", "recruiting", "emploi", "emplois",
+                  "talent", "talents", "soft", "talentsoft", "icims", "join", "apply", "offres", "offre", "portal", "global",
+                  "france", "group", "groupe", "international", "digital", "solutions", "services", "consulting",
+                  "technologies", "engineering", "systems", "login", "auth", "account", "accounts", "myjobs", "external"}
+
+
+def _words(host: str) -> set:
+    return {w for w in re.split(r"[.\-]", host.lower()) if len(w) >= 4 and w not in _GENERIC_WORDS and not w.isdigit()}
+
+
+def _account_key(site: str, d: dict) -> str | None:
+    """The key of the account held for a website: its own, else the same company's under another address (Akkodis:
+    'talentsoft.akka-technologies.com' for 'akka-cand.talent-soft.com'; 'ibm.com' for 'login.ibm.com'). Workday and
+    SuccessFactors keep an account per company tenant: their own key only."""
+    if site in d:
+        return site
+    host = site.split("/")[0]
+    if _SHARED_ATS.match(host) or re.search(r"myworkday(?:jobs|site)\.com$|icims\.com$", host) or host.startswith("file:"):
+        return None
+    mine = _words(host)
+    base = ".".join(host.split(".")[-2:])
+    for k in d:
+        kh = k.split("/")[0]
+        if _SHARED_ATS.match(kh) or re.search(r"myworkday(?:jobs|site)\.com$|icims\.com$", kh) or kh.startswith("file:"):
+            continue
+        if base not in ("talent-soft.com", "successfactors.eu", "jobs.net") and ".".join(kh.split(".")[-2:]) == base:
+            return k  # 'login.ibm.com' and 'ibm.com'
+        theirs = _words(kh)
+        if mine & theirs or any(len(a) >= 5 and len(b) >= 5 and (a in b or b in a) for a in mine for b in theirs):
+            return k  # 'akka' in both; 'arkea' inside 'cmarkea'
+    return None
+
+
 def account(site: str, email: str, create: bool = False, path=None) -> dict | None:
-    """The account the app holds on a website, or a new one (a password made for that website alone) when create."""
+    """The account the app holds on a website (or the same company's under another address), or a new one (a password
+    made for that website alone) when create."""
     with _ACCOUNTS_LOCK:
         d = load_accounts(path)
-        if site in d or not create:
-            return d.get(site)
+        key = _account_key(site, d)
+        if key or not create:
+            return d.get(key) if key else None
         d[site] = {"email": email, "password": new_password(), "state": "creating", "created": _now()}
         _save_accounts(d, path)
         return d[site]
@@ -964,8 +1020,9 @@ def account(site: str, email: str, create: bool = False, path=None) -> dict | No
 def set_account(site: str, path=None, **kw):
     with _ACCOUNTS_LOCK:
         d = load_accounts(path)
-        if site in d:
-            d[site].update(kw)
+        key = _account_key(site, d)
+        if key:
+            d[key].update(kw)
             _save_accounts(d, path)
 
 
@@ -981,7 +1038,10 @@ _SIGNUP_TXT = re.compile(r"cr[ée]er (?:un |mon |votre )?compte|(?:me |vous )?cr
                          r"pas encore inscrit|pas encore de compte|pas de compte|not (?:yet )?registered|no account yet|"
                          r"don.t have an account|new here",
                          re.I)
-_SIGNIN_BTN = re.compile(r"^\s*(?:se connecter|connexion|me connecter|je me connecte|sign ?in|log ?in|login|connect)\s*[→›»>]?\s*$",
+# Parrot (talentview, 26 Nov 2026): 'Déjà inscrit ? Connectez-vous' under its sign-up form
+_SIGNIN_BTN = re.compile(r"^\s*(?:d[ée]j[àa] (?:inscrit|un compte|candidat)\s*\?\s*)?(?:se connecter|connexion|me connecter|je me connecte|"
+                         r"connectez[- ]vous|identifiez[- ]vous|s.identifier|je m.identifie|sign ?in|log ?in|login|connect)"
+                         r"\s*[→›»>]?\s*$",
                          re.I)
 _CREATE_BTN = re.compile(r"^\s*(?:cr[ée]er (?:un |mon |votre )?(?:compte|espace(?: candidat)?|profil)|cr[ée]er|s'inscrire|"
                          r"je m'inscris|inscription|(?:s'|m')?enregistrer|je m'enregistre|valider (?:mon |l')?inscription|"
@@ -1362,6 +1422,159 @@ _ACCOUNT_OK = re.compile(r"votre compte est (?:maintenant )?actif|compte (?:a [�
                          r"reset|updated)", re.I)
 _CV_FIRST = ("This website starts the application with your CV: drop your CV in the window (the website reads it and fills "
              "the form), then click 'Continue' and the app fills what is left.")
+_CV_KEPT = re.compile(r"\bcv (?:actuel|existant|enregistr|d[ée]j[àa]|de (?:mon|votre) (?:espace|profil|compte))|"
+                      r"(?:current|existing|saved) (?:cv|r[ée]sum[ée])|(?:cv|r[ée]sum[ée]) (?:on file|from (?:my|your) profile)",
+                      re.I)
+# 26 Nov 2026 (IBM, after a correct sign-in): 'Inscription à l'authentification multifacteur', choose a verification method.
+# A security choice on the user's own account: the app never makes it, it says so
+_MFA_SETUP = re.compile(r"authentification (?:multi-?\s?facteurs?|[àa] (?:deux|2) facteurs)|multi-?\s?factor auth|"
+                        r"two[- ](?:step|factor) (?:verification|authentication)|\b2fa\b|v[ée]rification en (?:deux|2) [ée]tapes|"
+                        r"double authentification", re.I)
+_MFA_MSG = ("This website asks you to set up two-step verification on your account (how it sends you a code). Choose it "
+            "in the window (a choice the app never makes), then click 'Continue'. At the next sign-ins, a code sent by email "
+            "is typed in the box the app shows.")
+
+
+def _shown(frame) -> bool:
+    """A challenge frame on screen (a captcha to solve), not one kept hidden until a challenge is needed (invisible
+    reCAPTCHA keeps its 'bframe' in the page)."""
+    try:
+        el = frame.frame_element()
+        box = el.bounding_box()
+        return bool(box and box["width"] > 50 and box["height"] > 50 and el.is_visible())
+    except Exception:
+        return True  # unknown: treated as shown (the user's to look at)
+
+
+# Questions drawn as buttons with a circle / square icon instead of radio inputs (talentview: Parrot, 26 Nov 2026:
+# 'A partir de quand êtes vous disponible... ?' then 'Immédiatement / Immediately', '1 to 3 months'...): one group per
+# question, the question being the text just above its choices
+_CHOICES = r"""() => {
+  // a radio's or a box's own drawing only ('circle-question' is a help button: Parrot's 'Centre d'aide')
+  const ICONS = /^(circle|circle-dot|dot-circle|circle-check|check-circle|square|square-check|check-square)$/;
+  const isChoice = b => b.tagName === 'BUTTON' && (b.innerText || '').trim() && b.offsetParent !== null &&
+    [...b.querySelectorAll('svg[data-icon]')].some(s => ICONS.test(s.getAttribute('data-icon')));
+  const all = [...document.querySelectorAll('button')].filter(isChoice);
+  const groups = [], seen = new Set();
+  let k = 0;
+  for (const b of all) {
+    if (seen.has(b)) continue;
+    let box = b.parentElement;
+    while (box && [...box.querySelectorAll('button')].filter(c => isChoice(c) && !seen.has(c)).length < 2) box = box.parentElement;
+    if (!box) continue;
+    const opts = [...box.querySelectorAll('button')].filter(c => isChoice(c) && !seen.has(c));  // each in one group only
+    opts.forEach(o => seen.add(o));
+    let q = '', e = box;
+    for (let i = 0; i < 4 && e && !q; i++, e = e.parentElement) {
+      for (let s = e.previousElementSibling; s && !q; s = s.previousElementSibling) {
+        const t = (s.innerText || '').trim();
+        if (t && t.length < 500) q = t;
+      }
+    }
+    groups.push({question: q.replace(/\s+/g, ' '), options: opts.map(o => {
+      o.setAttribute('data-jfc', String(++k));
+      const icon = [...o.querySelectorAll('svg[data-icon]')].map(s => s.getAttribute('data-icon')).find(i => ICONS.test(i)) || '';
+      return {id: String(k), text: (o.innerText || '').trim().replace(/\s+/g, ' '),
+              chosen: /dot|check/.test(icon) || o.getAttribute('aria-pressed') === 'true' ||
+                      o.getAttribute('aria-checked') === 'true' || /\b(selected|active|checked|is-checked)\b/.test(o.className || '')};
+    })});
+  }
+  return groups;
+}"""
+# the question written above a field that has no label of its own, with the hint under it ('(Entrez uniquement la
+# valeur en chiffres)'): Parrot's questionnaire
+_QUESTION_ABOVE = r"""(ids) => ids.map(id => {
+  const el = document.querySelector(`[data-jf="${id}"]`);
+  if (!el) return '';
+  let q = '', e = el;
+  for (let i = 0; i < 5 && e && !/\?/.test(q); i++, e = e.parentElement)
+    for (let s = e.previousElementSibling; s && !/\?/.test(q); s = s.previousElementSibling) {
+      const t = (s.innerText || '').trim();
+      if (t && t.length < 400) q = `${t} ${q}`;
+    }
+  const after = (el.parentElement && el.parentElement.nextElementSibling) || el.nextElementSibling;
+  const hint = after ? (after.innerText || '').trim().slice(0, 200) : '';
+  return /\?/.test(q) ? `${q} ${hint}`.replace(/\s+/g, ' ').trim().slice(0, 600) : '';
+})"""
+# any form control at all, even one the page scan leaves out (hidden radios drawn over): never a 'step without field'
+_ANY_CONTROL = r"""() => [...document.querySelectorAll('input:not([type=hidden]), select, textarea, [role=radio], [role=checkbox],
+  [role=combobox], [contenteditable=true]')].filter(e => !/g-recaptcha-response|h-captcha-response/.test(
+  `${e.className || ''} ${e.name || ''} ${e.id || ''}`)).length"""
+
+
+def answer_choices(page, values: dict, note=lambda m: None) -> tuple[int, list]:
+    """Each question drawn as choice buttons: answered with the user's own answer (the same rules as radio buttons), never
+    guessed. -> (questions answered now, questions the app has no answer for)."""
+    done, unknown = 0, []
+    for fr in page.frames:
+        try:
+            groups = fr.evaluate(_CHOICES)
+        except Exception:
+            continue
+        for g in groups:
+            texts = [o["text"] for o in g["options"]]
+            if any(o["chosen"] for o in g["options"]):
+                continue
+            kind = field_kind({"tag": "input", "type": "radio", "label": texts[0], "group": f"{g['question']} {' '.join(texts)}"})
+            value = values.get(kind) or ""
+            i = pick_option([""] + texts, kind, value) if kind and value else None
+            if not i:
+                unknown.append(g["question"][:160] or " / ".join(texts)[:160])
+                continue
+            try:
+                fr.locator(f'[data-jfc="{g["options"][i - 1]["id"]}"]').click(timeout=4000)
+                note(f"answered '{g['question'][:60]}': {texts[i - 1][:40]}")
+                done += 1
+            except Exception:
+                unknown.append(g["question"][:160])
+    return done, unknown
+
+
+def _no_control(page) -> bool:
+    for fr in page.frames:
+        try:
+            if fr.evaluate(_ANY_CONTROL) or fr.evaluate(_CHOICES):
+                return False
+        except Exception:
+            continue
+    return True
+
+
+def _intro_step(scans):
+    """A step of an application holding no field at all (a company video, a presentation) and its one 'Suivant / Next'
+    button: pressed to reach the questions. Never 'Postuler' / 'Envoyer' (_SENDS_FINAL), never on a page with a field.
+    -> (frame, button) or None."""
+    if any(f["type"] not in ("hidden",) for _, sc in scans for f in sc["fields"]) or any(sc.get("files") for _, sc in scans):
+        return None
+    found = [(fr, b) for fr, sc in scans for b in sc["buttons"] if not b.get("nav") and b["tag"] != "a"  # (a list's pages)
+             and _CV_NEXT.match(b["text"]) and not _SENDS_FINAL.search(b["text"])]
+    return found[0] if len(found) == 1 else None
+
+
+def _files_asked(scans, job, note=lambda m: None) -> dict:
+    """Nothing the app fills on the page, a file field asked: a website that starts with the CV (_CV_FIRST), unless its
+    only file fields are for the letter (SFR, 26 Nov 2026: 'Joindre le CV actuel de mon espace personnel' chosen,
+    'Lettre de motivation*' a file field): an application form waiting for the letter, never a CV start."""
+    if job.get("_cv_done"):
+        return _files_given(job)
+    # each file field's own words (its label), the words near it only without one: 'Lettre de motivation*' stands beside
+    # the 'Joindre un nouveau CV' choice
+    files = [f.get("label") or f.get("aria") or f.get("near") or f.get("name") or "" for _, sc in scans for f in sc.get("files", [])]
+    if files and all(_LETTER_FILE.search(t) and not _CV_FILE.search(t) for t in files):
+        if job.get("letter_path") and (not job.get("dry_run") or job.get("dry_cv")) and not job.get("_letter_done") and \
+                attach_letter(scans, job["letter_path"], note, cv_filename(job["values"]).replace("CV", "Lettre", 1)):
+            job["_letter_done"] = True
+        kept = any(_CV_KEPT.search(f"{f.get('label') or ''} {f.get('near') or ''}") for _, sc in scans for f in sc["fields"]
+                   if f["type"] == "radio" and f.get("checked"))
+        done = bool(job.get("_letter_done"))
+        return {"state": "filled" if done else "nothing", "filled": ["letter"] if done else [],
+                "message": "The application form is open" + (" and the CV kept in your space on this website is chosen"
+                                                             if kept else "") + ". " +
+                ("Your cover letter is attached: check the form and submit it." if done else
+                 "Attach your cover letter (the PDF on the offer's card: write it there first) and submit.")}
+    return {"state": "needs_user", "filled": [], "message": _CV_FIRST}
+
+
 _SUBMIT_SMALL = 4  # a sign-in form's own submit button: a form of a few fields (email, password, a box)
 
 
@@ -1396,6 +1609,31 @@ _ERRORS = r"""() => {
 }"""
 
 
+# the website's CV reader turned the file down (Coexya / cvcatcher, 26 Nov 2026: 'Nous n'avons pas pu traiter votre CV. Merci
+# de réessayer avec un autre fichier.', only 'Réessayer' left on the page)
+_CV_REFUSED = re.compile(r"[^.!\n]{0,40}(?:pas pu|impossible d[e']|unable to|could not|couldn.t|failed to)\s*(?:traiter|lire|"
+                         r"analyser|read|process|parse|analy[sz]e)\s+(?:votre |le |ton |your |the )?(?:cv|curriculum|"
+                         r"resume|résumé|fichier|file)\b[^.!\n]{0,40}", re.I)
+
+
+def cv_refused(page) -> str:
+    """The sentence where the website says it could not read the CV given to it, or ''."""
+    for fr in page.frames[:6]:
+        try:
+            m = _CV_REFUSED.search(fr.evaluate("() => document.body ? document.body.innerText : ''") or "")
+        except Exception:
+            continue
+        if m:
+            return re.sub(r"\s+", " ", m.group(0)).strip()[:120]
+    return ""
+
+
+def _cv_refused_state(page) -> dict:
+    return {"state": "needs_user", "filled": [], "message": f"The website could not read the CV ('{cv_refused(page)}'): try "
+            "again in the window (its 'Réessayer / Retry', or another file: a PDF made from a text document reads best), "
+            "then click 'Continue'."}
+
+
 def page_errors(page) -> list[str]:
     """What the website says is wrong (its error messages beside the fields), from every frame: shown to the user."""
     out = []
@@ -1423,6 +1661,11 @@ _LOST_SEND = re.compile(r"recevoir|r[ée]initialis|r[ée]cup[ée]rer|retrouver|e
 # a new-password page's own button (Sorbonne: never the 'create an account' button remembered on the website)
 _RESET_BTN = re.compile(r"(?:enregistrer|modifier|changer|r[ée]initialiser|valider|d[ée]finir|save|set|reset|change|update|"
                         r"confirm)\w*\b.{0,30}(?:mot de passe|password)", re.I)
+# the website says an account exists for the email typed in its account form
+_EXISTS = re.compile(r"(?:compte|adresse (?:e-?mail|mail|[ée]lectronique)|e-?mail|identifiant|login)[^.]{0,50}(?:existe d[ée]j[àa]|"
+                     r"d[ée]j[àa] (?:utilis|enregistr|associ|pris|existant|inscrit))|d[ée]j[àa] inscrit|already (?:exists|"
+                     r"registered|in use|taken|been registered|associated)|(?:an )?account (?:already )?exists? (?:with|for) "
+                     r"(?:this|that|the) e-?mail|email (?:address )?is already", re.I)
 _SENDS = re.compile(r"postul|apply|candidat|submit|soumettre|envoyer|send|bewerb|transmettre", re.I)
 
 
@@ -1490,6 +1733,13 @@ def _drive(page, job, note, accounts_path, max_steps):
     seen, memories = {}, {}
     job["_route"], job["_learn"] = [], {}
     job.setdefault("_start", page.url.split("#")[0])  # the offer: where a sign-in that leads elsewhere comes back to
+    asked = job.get("_asked") or ""
+    if asked and not job.get("_back") and site_of(asked) == site_of(page.url) and _HOME_PATH.match(urlparse(page.url).path) \
+            and not _HOME_PATH.match(urlparse(asked).path):
+        # the offer's address now leads to the website's home page (Talentsoft, 26 Nov 2026: a closed offer redirects
+        # there): nothing to apply to - said, never a sign-in on the home page
+        return page, {"state": "gone", "message": "This offer's address now leads to the website's home page: the offer "
+                      "is closed or filled."}
     tried = job.setdefault("_tried", {})  # per page address: the 'apply' buttons already pressed there
     answered, waited, steps = set(), {}, 0
 
@@ -1504,8 +1754,19 @@ def _drive(page, job, note, accounts_path, max_steps):
             d[step] = b["text"]
 
     def refused(fr, sc, pg, said=()):  # the website refuses the app's password: its 'forgotten password' once, or said
+        if job.pop("_creating_try", False):  # the sign-in tried for an account never made by the app: none, so make it
+            job["_signed"] = False
+            note("no account there with this password: making it")
+            return pg, None
+        held = account(site, job.get("email", ""), path=accounts_path) or {}
         set_account(site, accounts_path, state="wrong_password")
         job["_signed"] = False  # not signed in: never 'back to the offer' as if it were
+        if "user" in (held.get("password_from") or ""):
+            # a password the user gave (an account made by hand, 26 Nov 2026: Amundi): never a reset asked behind their
+            # back, said
+            return pg, {"state": "wrong_password", "errors": list(said), "message": "The website refuses the password you "
+                        "gave for this account. Check it on the website (or use its 'forgotten password'), then type the "
+                        "right one in the box below."}
         lost = None if job.get("_lost_asked") or job.get("dry_run") else \
             pick_button(sc["buttons"], _LOST_LINK, prefer_submit=False)
         if lost:  # a link by email then sets the app's password
@@ -1529,7 +1790,8 @@ def _drive(page, job, note, accounts_path, max_steps):
                 note("cookie banner: optional cookies refused")
         scans = _still_scan(page)
         frame, scan = _main(scans)
-        captcha = any(sc["captcha"] for _, sc in scans) or any(_CHECK_FRAME.search(f.url or "") for f in page.frames) or \
+        captcha = any(sc["captcha"] for _, sc in scans) or any(_CHECK_FRAME.search(f.url or "") and _shown(f)
+                                                               for f in page.frames) or \
             any(_TEXT_CAPTCHA.search(_text(f)) for _, sc in scans for f in sc["fields"])  # SFR: 'recopier le texte ci-dessus'
         lost_form = None
         if job.get("_resetting") and not job.get("dry_run"):  # the 'forgotten password' form opened after a refused sign-in
@@ -1568,6 +1830,21 @@ def _drive(page, job, note, accounts_path, max_steps):
                 note("the website's terms accepted (you allowed it for your accounts)")
                 clicked("terms_ok", ok[1])
                 page = _click(ok[0], ok[1], page)
+                continue
+        if job.get("_created") and not job.get("_exists_seen") and _EXISTS.search(
+                " ".join(f"{sc['title']} {sc.get('heading', '')} {sc.get('body', '')[:2000]}" for _, sc in scans)
+                + " " + " ".join(page_errors(page))):
+            # the website knows this email already (an account made before, by the user or another visit): never a second
+            # account - its sign-in with the app's password, its 'forgotten password' if refused
+            job["_exists_seen"], job["_created"] = True, False
+            set_account(site, accounts_path, state="exists")
+            note("the website says an account exists for this email: signing in instead")
+            go = next((x for _, sc in scans for x in sc["buttons"] if _SIGNIN_BTN.search(x["text"]) or
+                       re.search(r"(?:se connecter|connectez.vous|sign in|log in|j.ai d[ée]j[àa] un compte|already have an "
+                                 r"account)", x["text"], re.I)), None)
+            if go:
+                fr_go = next(fr for fr, sc in scans if go in sc["buttons"])
+                page = _click(fr_go, go, page)
                 continue
         if job.pop("_signing", False):
             hit = next(((fr, sc) for fr, sc in scans if any(f["type"] == "password" for f in sc["fields"])
@@ -1671,8 +1948,8 @@ def _drive(page, job, note, accounts_path, max_steps):
         resetting = _RESET_PAGE.search(f"{page.url} {scan['title']} {scan.get('heading', '')} {scan.get('body', '')[:300]}")
         if kind == "sign_up" and pick_button(scan["buttons"], _SIGNIN_BTN) and not resetting:
             known = account(site, job.get("email", ""), path=accounts_path)
-            if known and known.get("state") != "creating":
-                kind = "sign_in"  # a page with both blocks (Talentsoft): the account exists, so its sign-in, never a new one
+            if known and (known.get("state") != "creating" or not (job.get("_creating_tried") or job.get("dry_run"))):
+                kind = "sign_in"  # a page with both blocks (Talentsoft): the account exists (or may: made by hand), its sign-in
         if kind == "sign_up" and (uploads or any(field_kind(f) == "cover_letter" for f in scan["fields"])):
             kind = "application_form"  # an application form that also makes the account: filled, never sent
         if kind == "other" and _ACCOUNT_OK.search(f"{scan['title']} {scan.get('heading', '')} {scan.get('body', '')[:400]}"):
@@ -1692,6 +1969,12 @@ def _drive(page, job, note, accounts_path, max_steps):
             return page, {"state": "needs_link", "message": "Your account is made: the website sent an email to confirm "
                           "it. Click the link in that email, then 'Continue' here."}
         roles, plan = dict(memory.get("fields") or {}), None  # the details Claude named on this website before
+        if kind == "other" and len(scan["fields"]) <= 1 and len(scan["buttons"]) <= 15 and _CHECKING.search(
+                f"{scan['title']} {scan.get('heading', '')} {scan.get('body', '')} {' '.join(b['text'] for b in scan['buttons'])}"):
+            # a robot check (ARCEP, 26 Nov 2026: 'What code is in the image?', its one field read by a free model as an
+            # application form, then 'no empty field the app knows'): said before any reading, never passed by the app
+            return page, {"state": "needs_user", "message": "The website checks that a person is there (a robot check, a "
+                          "code in an image): pass it in the window (the app never does), then click 'Continue'."}
         if kind == "other" and scan["fields"] + scan["buttons"]:
             plan, how = claude_forms.plan_page(job.get("ai_key", ""), site_of(page.url), page.url, scan["title"], scan["fields"],
                                                scan["buttons"], note, free=job.get("ai_free"))
@@ -1708,6 +1991,21 @@ def _drive(page, job, note, accounts_path, max_steps):
                 roles.update(named)
                 learning("fields").update({k: v for k, v in named.items() if v in _MEMORABLE})
                 note(f"page read by {how}: {kind}")
+        if kind == "sign_up" and job.get("_signed") and not resetting and page_kind(scan) != "sign_up" \
+                and (account(site, job.get("email", ""), path=accounts_path) or {}).get("state") == "created":
+            # signed in with the user's account, an AI reading sees an account form where the rules see none (IBM, 26 Nov
+            # 2026: the page after 'Apply now', signed in): never an account made, nor filled, over the user's own
+            what = re.sub(r"\s+", " ", scan.get("heading") or scan["title"] or "").strip()[:80]
+            if _MFA_SETUP.search(f"{scan['title']} {scan.get('heading', '')} {scan.get('body', '')[:600]}"):
+                return page, {"state": "needs_user", "message": _MFA_MSG}  # (IBM: 'Inscription à l'authentification multifacteur')
+            return page, {"state": "needs_user", "message": f"Signed in with your account, {site_of(page.url)} shows a page "
+                          f"the app does not know{f' ({what!r})' if what else ''}: finish it in the window (often a check "
+                          "of your identity or your profile), then click 'Continue'."}
+        if kind == "application_form" and plan and job.get("_next_steps") and page_kind(scan) == "other" and not uploads:
+            # inside the application's own question steps, a question asked as a field read by an AI as an application
+            # form (Parrot, 26 Nov 2026: 'Q 2/4 : Quelles sont vos prétentions salariales ?', its field 'Rédigez votre
+            # réponse...'): the steps' own handling reads the question above the field and answers it
+            kind = "other"
         job["_route"].append(kind)
         key = (page.url, claude_forms.signature(scan["fields"], scan["buttons"]))
         seen[key] = seen.get(key, 0) + 1
@@ -1793,6 +2091,8 @@ def _drive(page, job, note, accounts_path, max_steps):
             if filled:
                 todo = ("your CV and cover letter are attached: check them and submit" if "letter" in filled else
                         "your CV is attached: check them, add your letter if the form takes one, and submit") if "cv" in filled \
+                    else ("your CV was given at the website's CV step: check them, add your letter if the form takes one, "
+                          "and submit") if job.get("_cv_uploaded") or job.get("_cv_next") \
                     else "check them, attach your CV and letter, and submit"
                 return page, {"state": "filled", "filled": sorted(set(filled)), "message": f"{len(set(filled))} kind(s) of "
                               f"field filled: {todo}." + extra}
@@ -1810,10 +2110,18 @@ def _drive(page, job, note, accounts_path, max_steps):
                     seen.clear()  # its own steps: the same page, moving on
                     page = _click(fr, b, page)
                     continue
-                return page, (_files_given(job) if job.get("_cv_done") else {"state": "needs_user", "filled": [], "message": _CV_FIRST})
+                return page, _files_asked(scans, job, note)
             return page, {"state": "nothing", "filled": [], "message": "The application form is open; it had no empty field "
                           "the app knows. Fill it in the window." + extra}
 
+        if kind == "offer_page" and plan and page_kind(scan) == "other" and not cands and not uploads \
+                and not (saved_apply and _button_id(saved_apply) not in here) \
+                and not (planned and _button_id(planned) not in here and not _sends_form(planned)
+                         and not _NOT_APPLY.search(planned.get("text") or "")):
+            # an AI reading says 'offer page' where nothing opens an application: the page's own steps instead (Parrot, 26 Nov
+            # 2026, signed in: 'Q 1/3 : A partir de quand êtes vous disponible ?' read as an offer page by a free model; the
+            # app stopped at 'the application did not open' where, without the reading, it answers and goes on)
+            kind = "other"
         if kind == "offer_page" and sum(1 for _, sc in scans for f in sc["fields"] if field_kind(f) in _IDENTITY
                                         and f["type"] not in ("checkbox", "radio") and (f["value"] or "").strip()) >= 2:
             # the user's details already in this page's fields: an application form, whatever a reading said; its
@@ -1822,8 +2130,10 @@ def _drive(page, job, note, accounts_path, max_steps):
                           "attach what is missing, and submit."}
         if kind == "offer_page":
             # an AI's or a remembered choice passes the same rules as the app's own: never a button that sends a form
+            # nor one the rules know never opens an application (Coexya, 26 Nov 2026: the CV read, its form not shown yet,
+            # an AI reading chose 'Créer une alerte'; a job alert, a share, a sign-in with LinkedIn, a spontaneous application)
             pick = next(((frame, b) for b in (saved_apply, planned) if b and _button_id(b) not in here
-                         and not _sends_form(b)), None) or \
+                         and not _sends_form(b) and not _NOT_APPLY.search(b.get("text") or "")), None) or \
                 (cands[0] if cands else None)
             if pick is None:
                 if uploads and _cv_first(page, scans, job, note):
@@ -1840,7 +2150,9 @@ def _drive(page, job, note, accounts_path, max_steps):
                         seen.clear()  # its own steps: the same page, moving on
                         page = _click(fr, b, page)
                         continue
-                    return page, (_files_given(job) if job.get("_cv_done") else {"state": "needs_user", "message": _CV_FIRST})
+                    return page, _files_asked(scans, job, note)
+                if cv_refused(page):
+                    return page, _cv_refused_state(page)
                 mail = by_email(scans, (job.get("email", ""), job["values"].get("email", "")))
                 if mail:
                     return page, {"state": "by_email", "message": f"This offer is applied to by email: write to {mail} with "
@@ -1865,7 +2177,12 @@ def _drive(page, job, note, accounts_path, max_steps):
             if job.get("dry_run"):  # a test on a real website: never signs in, never creates an account
                 return page, {"state": "dry_run", "wall": "sign_in", "message": "dry run: a sign-in page (no account used)"}
             if acct and acct.get("state") == "creating":
-                acct = None  # its form was filled but never sent: no account there yet (the sign-up reuses its password)
+                if job.get("_creating_tried") or job.get("dry_run"):
+                    acct = None  # its form was never sent by the app, and its sign-in was refused: no account yet
+                else:
+                    # its form was never sent by the app, but the user may have made the account by hand with this
+                    # password (Workday): a sign-in first, the account form only if it is refused
+                    job["_creating_tried"] = job["_creating_try"] = True
             if acct:
                 fill_account(frame, scan, acct, job.get("allow_terms", False), roles)
                 b = _sign_in_button(scan, memory, planned, plan)
@@ -1972,6 +2289,8 @@ def _drive(page, job, note, accounts_path, max_steps):
                               "website is in Settings). Press its 'Create Account' yourself. If nothing happens, this website "
                               "takes accounts only from your own browser: create it there with the same email and password, "
                               "then 'Continue' here (the app signs in)."}
+            if job.get("never_create"):  # a check on real websites: never an account made, only said
+                return page, {"state": "would_create", "message": f"would create an account here ('{b['text'][:40]}')"}
             note(f"creating the account (password made for this website alone): '{b['text'][:40]}'")
             clicked("create_account", b)
             job["_created"] = True
@@ -2002,9 +2321,11 @@ def _drive(page, job, note, accounts_path, max_steps):
             continue
 
         said = f"{scan['title']} {scan.get('heading', '')}"
-        if _GONE.search(said):
+        if _GONE.search(said) or (len(scan["fields"]) <= 6 and len(scan["buttons"]) <= 15 and _GONE_BODY.search(scan.get("body", ""))):
             return page, {"state": "gone", "message": "This offer's page no longer exists on the website: the offer is "
                           "probably filled or closed."}
+        if _MFA_SETUP.search(said):
+            return page, {"state": "needs_user", "message": _MFA_MSG}
         small = len(scan["fields"]) <= 1 and len(scan["buttons"]) <= 15  # a check or a block page holds little
         if captcha:
             return page, {"state": "needs_user", "message": "Solve the captcha in the window (the app never does), then "
@@ -2040,7 +2361,7 @@ def _drive(page, job, note, accounts_path, max_steps):
                 seen.clear()  # its own steps: the same page, moving on
                 page = _click(fr, b, page)
                 continue
-            return page, (_files_given(job) if job.get("_cv_done") else {"state": "needs_user", "message": _CV_FIRST})
+            return page, _files_asked(scans, job, note)
         mail = by_email(scans, (job.get("email", ""), job["values"].get("email", "")))
         if mail:
             return page, {"state": "by_email", "message": f"This offer is applied to by email: write to {mail} with your CV "
@@ -2048,7 +2369,55 @@ def _drive(page, job, note, accounts_path, max_steps):
         if job.get("_created"):  # the account form was just sent and this page says nothing known: the email decides
             return page, {"state": "needs_link", "message": "Your account form is sent. If the website emails you a link or "
                           "a code, use it (a code goes in the box here), then click 'Continue'."}
+        if job.get("_next_steps") and job.get("_next_steps", 0) < 8 and \
+                any(f["type"] not in ("hidden", "checkbox", "radio", "file") for _, sc in scans for f in sc["fields"]):
+            # inside the application's own steps (the app pressed their 'Suivant'): a question asked as a field (Parrot
+            # Q 2/3 'Quelles sont vos prétentions salariales ?'): filled with the user's answer, the next step only when
+            # nothing required is left empty; otherwise the question is shown to the user
+            kinds = []
+            for fr, sc in scans:
+                blank = [f for f in sc["fields"] if f["type"] not in ("hidden", "checkbox", "radio", "file")
+                         and not (f["value"] or "").strip() and field_kind(f) is None]
+                try:  # a question written above its field ('Rédigez votre réponse...' says nothing): read as its label
+                    asked = fr.evaluate(_QUESTION_ABOVE, [f["id"] for f in blank]) if blank else []
+                except Exception:
+                    asked = []
+                for f, q in zip(blank, asked):
+                    if q:
+                        f["label"] = f"{f.get('label') or ''} {q}".strip()
+                kinds += fill_frame(fr, job["values"], job.get("letter", ""), sc, roles)
+            page.wait_for_timeout(400)
+            after = _still_scan(page)
+            left = [f for _, sc in after for f in sc["fields"] if f["type"] not in ("hidden", "checkbox", "radio", "file")
+                    and not (f["value"] or "").strip() and (f.get("required") or re.search(r"\*", _text(f)))]
+            nxt = _intro_step([(fr, {**sc, "fields": []}) for fr, sc in after]) if kinds and not left else None
+            if nxt:
+                job["_next_steps"] += 1
+                note(f"step answered ({', '.join(sorted(set(kinds)))}): '{nxt[1]['text'][:30]}'")
+                seen.clear()
+                page = _click(nxt[0], nxt[1], page)
+                continue
+            ask = re.sub(r"\s+", " ", _text(left[0]) if left else (scan.get("heading") or scan["title"]))
+            return page, {"state": "filled" if kinds else "needs_user", "filled": sorted(set(kinds)),
+                          "message": ("Filled what the app knows on this step" if kinds else "This step asks a question the app "
+                                      "has no answer for") + f" ({ask[:120]}): answer the rest in the window, then click "
+                          "'Continue'."}
+        got, unknown = answer_choices(page, job["values"], note) if job.get("_next_steps", 0) < 8 else (0, [])
+        if unknown:  # a question the app has no answer for: the user's
+            return page, {"state": "needs_user", "filled": ["questions"] if got else [], "message": "This step asks: "
+                          + " | ".join(unknown[:3]) + ". Answer it in the window, then click 'Continue'."}
+        nxt = _intro_step(scans) if job.get("_next_steps", 0) < 8 and (got or _no_control(page)) else None
+        if nxt:  # Parrot (26 Nov 2026), signed in: 1 'Découvrez l'entreprise' (a video), 2 one question a screen, 'Suivant'
+            job["_next_steps"] = job.get("_next_steps", 0) + 1
+            fr, b = nxt
+            note(f"next step: '{b['text'][:30]}'" if got else f"a step without any field: '{b['text'][:30]}'")
+            seen.clear()  # the same address, the next step
+            page.wait_for_timeout(500)
+            page = _click(fr, b, page)
+            continue
         break
+    if cv_refused(page):
+        return page, _cv_refused_state(page)
     return page, {"state": "no_form", "filled": [], "message": "No application form found on this page: open it in the window "
                   "(sign in, click 'Postuler / Apply'), then click 'Continue'."}
 
@@ -2082,12 +2451,49 @@ def _open_failed(err: str) -> str:
     return f"This offer's page could not be opened: {err.splitlines()[0][:160]}"
 
 
+# The app's browser (the user's request, 26 Nov 2026: 'the auto-filling in the same browser as the app'): ONE Chromium with
+# the app's profile, its control port open on this computer only; the app's own pages are its first tab, every 'fill' a tab
+# beside it. Started by 'python -m jobfinder.launch', or by the first 'fill'.
+CDP_PORT = int(os.environ.get("JOBFINDER_BROWSER_PORT", "9333"))
+APP_URL = os.environ.get("JOBFINDER_APP_URL", "http://localhost:8501")
+
+
+def _cdp_up(port=None) -> bool:
+    import urllib.request
+    port = port or CDP_PORT
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def start_app_browser(executable: str, url: str = "", profile_dir=PROFILE_DIR, port=None, extra_args=()) -> bool:
+    """The app's browser started (its window shows `url`: the app), unless it runs already. -> True once it answers.
+    extra_args: tests ('--headless=new')."""
+    port = port or CDP_PORT
+    if _cdp_up(port):
+        return True
+    import subprocess
+    Path(profile_dir).mkdir(parents=True, exist_ok=True)
+    subprocess.Popen([executable, f"--user-data-dir={profile_dir}", f"--remote-debugging-port={port}",
+                      "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
+                      "--start-maximized", *extra_args] + ([url] if url else []),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(60):
+        if _cdp_up(port):
+            return True
+        time.sleep(0.25)
+    return False
+
+
 class ApplyWindow:
-    """One browser window for applications, owned by one worker thread. status[uid]: what happened to each offer."""
+    """One browser window for applications, owned by one worker thread. status[uid]: what happened to each offer.
+    Shown (not in tests): the app's own browser, shared with the app's pages (start_app_browser), each offer in a tab."""
 
     def __init__(self, profile_dir=PROFILE_DIR, headless=False, accounts_path=None):  # headless, accounts_path: tests
         self.profile_dir, self.headless, self.q, self.status = str(profile_dir), headless, queue.Queue(), {}
-        self.accounts_path = accounts_path
+        self.accounts_path, self.browser, self.browser_args = accounts_path, None, ()  # browser_args: tests
         self.lock, self.thread, self.pages = threading.Lock(), None, {}
 
     def _set(self, uid, **kw):
@@ -2112,6 +2518,13 @@ class ApplyWindow:
         self._start()
         self.q.put(("resume", uid, None, job))
 
+    def close(self, wait=10.0):
+        """The window's own browser closed and its worker ended (tests: each test's window used to stay open until the
+        end of the run, about 1 GB for 25 tests). The app's shared browser is only disconnected, never closed."""
+        if self.thread is not None and self.thread.is_alive():
+            self.q.put(("close", None, None, None))
+            self.thread.join(wait)
+
     def _start(self):
         if self.thread is None or not self.thread.is_alive():
             self.thread = threading.Thread(target=self._run, daemon=True, name="apply-window")
@@ -2124,17 +2537,33 @@ class ApplyWindow:
                 if ctx is None:
                     Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
                     self.pages = {}
-                    ctx = pw.chromium.launch_persistent_context(self.profile_dir, headless=self.headless, viewport=None,
-                                                                args=["--start-maximized"])
-                    return ctx, (ctx.pages[0] if ctx.pages else ctx.new_page())  # its first, blank tab
+                    if self.headless:  # tests: a hidden window of its own
+                        ctx = pw.chromium.launch_persistent_context(self.profile_dir, headless=True, viewport=None)
+                        return ctx, (ctx.pages[0] if ctx.pages else ctx.new_page())  # its first, blank tab
+                    # the app's browser: the one the app itself is shown in, started now (with the app) when it is not
+                    self._disconnect()
+                    if not start_app_browser(pw.chromium.executable_path, APP_URL, self.profile_dir, extra_args=self.browser_args):
+                        raise RuntimeError("the app's browser did not start")
+                    self.browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
+                    ctx = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
                 return ctx, ctx.new_page()
             except Exception:
                 try:
-                    ctx.close()
+                    if self.headless:
+                        ctx.close()
                 except Exception:
                     pass
+                self._disconnect()  # the app's browser: only the connection, never its window (the app's tab is there)
                 ctx = None
         raise RuntimeError("the application window could not be opened")
+
+    def _disconnect(self):
+        b, self.browser = getattr(self, "browser", None), None
+        try:
+            if b is not None:
+                b.close()  # a browser connected to (CDP): disconnects; the browser and its tabs stay open
+        except Exception:
+            pass
 
     def _run(self):
         from playwright.sync_api import sync_playwright
@@ -2142,6 +2571,15 @@ class ApplyWindow:
             ctx = None
             while True:
                 kind, uid, url, job = self.q.get()
+                if kind == "close":
+                    try:
+                        if self.headless and ctx is not None:
+                            ctx.close()
+                    except Exception:
+                        pass
+                    self._disconnect()
+                    self.pages = {}
+                    return
                 try:
                     if kind == "open":
                         ctx, page = self._page(pw, ctx)
@@ -2168,6 +2606,8 @@ class ApplyWindow:
                             self._set(uid, state="error", message="The application window was closed: click 'Open and fill' again.")
                             continue
                     notes = []
+                    if kind == "open":
+                        job = {**job, "_asked": url}  # the offer's own address (a closed one redirects to the home page)
                     page, status = drive(page, job, notes.append, self.accounts_path)
                     self.pages[uid] = page
                     page.bring_to_front()

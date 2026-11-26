@@ -42,7 +42,7 @@ offer back with **evidence**: when it was published, where the job is, why it ma
 | **Built to finish** | Websites that fail get a second try, a stopped scan resumes where it stopped, and a slow server never blocks the others. |
 | **Market insight** | Skills most asked for, skills missing from your CV, companies hiring, salaries stated, every 15 days. |
 | **Cover letters** | Drafts a French cover letter in LaTeX for any offer. |
-| **Apply in one click** | Opens the offer's application form in the app's own browser window and fills in your details and a short message written for the offer. You attach your CV and letter, and you submit. |
+| **Apply in one click** | Opens the offer's application form in a tab of the app's browser, signed in, filled with your details, your CV and the offer's cover letter (PDF) attached. You check and submit. |
 
 ## Quick start
 
@@ -51,7 +51,8 @@ git clone https://github.com/2ineddine/scrape-Job-websites.git && cd scrape-Job-
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
-streamlit run app.py            # opens http://localhost:8501
+python -m jobfinder.launch      # the app in its own browser, where 'fill' opens the applications beside it
+# or: streamlit run app.py      # the app in your usual browser; 'fill' then opens the app's browser
 ```
 
 Then, in the app:
@@ -108,22 +109,36 @@ education, right to work, nationality, how you heard about the offer, and the qu
 expectation, start date, English level, current position, 'based in Paris?', 'are you an employee of this company?'. The
 form's cover-letter box gets a **short message written for that offer (5 lines at most)**.
 
+The full cover letter is written on the offer's card as a **PDF** (shown there, downloadable, editable as text: the PDF
+is made again; dated from your town, taken from your address), and attached by **fill** when a form has a letter file
+field. The applications open in the **same browser as the app**, each in a tab beside it, when the app is started with
+`python -m jobfinder.launch`; shown in Firefox, the app says the applications open in its own browser (Chromium).
+
 - **Gets to the form by itself**: the offer's *Postuler / Apply* button (in a frame or behind a menu too), Workday's
   *Apply Manually* and *Sign in with email*, sign-ins that ask the email first, pages still being built by their scripts.
   A cookie banner is answered with its *refuse* choice.
 - **Accounts**: when a website asks for one, the app signs in with the account it holds there, or creates it with your
   account email and a strong password made for that website alone, kept in `data/accounts.json` on your computer only.
   A code or a password sent by email is typed in the app; a confirmation link is clicked in your mailbox.
+  An account whose form was filled but never sent (or one you made by hand) is tried by signing in first; only a
+  refused sign-in opens *create an account* again, with the same password. A website saying an account already exists
+  for your email is signed in to instead. A password you gave for an account you made yourself is never reset by the
+  app: a refusal is said. A website asking you to set up two-step verification is left to you (the app never chooses
+  how a code reaches you); its codes are then typed in the app's box.
 - **Knows each website**: what worked on a website (its buttons, its route, its fields) is kept and used at the next
   visit, and the specifics of known websites ship with the app (`jobfinder/data/apply_sites/`). A page no rule
   understands is read once, by Claude with an Anthropic key or by the free models of your other keys, structure only.
-- **Says it plainly** when an offer is applied to by email (with the address), starts with your CV, is gone, or when the
-  website turns the window away.
+- **Says it plainly** when an offer is applied to by email (with the address), starts with your CV, is gone (its page says
+  so, or its address now leads to the website's home page), or when the website turns the window away. A closed offer
+  stays marked *(closed)* in the Results table, listed last, without its *fill* link.
 - **Your CV** goes into a form's CV field (the one matched best to the offer), and the offer's cover letter (its PDF,
   written on the offer's card) into a letter file field.
 - **Lists and searches**: drop-downs that open a list (Greenhouse), place searches (Lever's location), date fields and
   masked fields are answered like the others; questions the offer asks only you (years of experience, a specific skill)
   are left to you.
+- **Applications in steps** (Parrot, talentview): a step without any field (a company video) goes on; questions drawn as
+  buttons or asked under a heading ('Quelles sont vos prétentions salariales ?') get your answers from Settings, step
+  after step; a question the app has no answer for stops the window there, named.
 - **Your phone in France**: a country picker beside the phone field is set to France (+33); forms drawn by web components
   (ADP) are read and filled too.
 - **Never** submits the application, presses a *one-click apply*, solves a captcha or ticks a newsletter box; a
@@ -183,6 +198,10 @@ platform's own public API, every list page loaded in a real browser, and Hellowo
 | Inserm (offers on its Softy board) | **13 → 152** offers read |
 | Alteca (one role posted in several cities) | **9 → 14** |
 | SNCF (offers listed by number in its sitemap) | missed → found |
+| Groupama Gan (pages turned by a script, under its cookie banner; 26 Nov 2026) | 10 → 300 offers listed |
+| Sii (offers titled "(m/w/x)", German style; 26 Nov 2026) | 0 → 309 offers listed |
+| Sanofi (sitemap dating every offer with its own making time; 26 Nov 2026) | 300 job pages opened each scan → reading stops after the recent ones |
+| Greiner (SuccessFactors' newer site, offers naming no language; 26 Nov 2026) | 36 offer links opening "not available" → their real pages |
 
 ## Reliability
 
@@ -200,11 +219,15 @@ stateDiagram-v2
 
 - **Second try** for every website that failed, after the others; one website's error never stops the rest.
 - **Resume** an unfinished scan: only the websites not read and the offers not analysed are done again.
-- **Polite and resilient**: one request per second per server, Workday's servers paced as one, a "slow down" (HTTP 429)
-  honoured for every website on that server, a server that stops answering left alone for 10 minutes.
+- **Polite and resilient**: one request per second per server, Workday's servers paced as one (its websites read one
+  after another, beside the others, so each gets Workday's whole pace), a "slow down" (HTTP 429) honoured for every
+  website on that server, a server that stops answering left alone for 10 minutes.
 - **Offers of the last 24 hours are kept** with their analysis: the next scan does not open or analyse them again,
   which saves time and AI quota.
-- **252 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
+- **Light on memory** (a 7.5 GB PC, the browser and editor open): at most 2 browsers read websites at once, the AI
+  browser reader included, plus 1 for job pages, started afresh every 40 pages. In the 26 Nov 2026 test a full scan
+  used 1 to 1.7 GB, more for a moment on very heavy pages.
+- **382 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
 
 ## Responsible use
 

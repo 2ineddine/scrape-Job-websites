@@ -274,14 +274,99 @@ def test_a_server_that_asks_to_slow_down_is_given_its_pause_and_workday_is_one_s
     monkeypatch.setattr(f, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
     monkeypatch.setattr(f.s, "request", lambda m, u, **k: answers.pop(0))
     assert f.get("https://murex.wd3.myworkdayjobs.com/wday/cxs/murex/x/jobs").status_code == 200
-    assert slept == [45.0] and any("HTTP 429" in n and "45 s" in n for n in notes)  # the pause asked for, then the retry
+    # the pause asked for (plus Workday's own spacing, 24 Nov 2026), then the retry
+    assert slept == [45.0 + web.WORKDAY_DELAY] and any("HTTP 429" in n and "45 s" in n for n in notes)
     # the pause is the whole server's: another Workday website asked meanwhile waits for it too
     answers[:] = [R(429), R(200)]
     g = web.Fetcher({**run_config(CONFIG_DEFAULT), "retries": 2, "delay": 0.0, "respect_robots": False}, notes.append)
     monkeypatch.setattr(g, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
     monkeypatch.setattr(g.s, "request", lambda m, u, **k: answers.pop(0))
     g.get("https://ipsen.wd103.myworkdayjobs.com/wday/cxs/ipsen/y/jobs")
-    assert slept[-1] == web._BUSY_WAIT  # no 'Retry-After': 30 s
+    assert slept[-1] == web._BUSY_WAIT + web.WORKDAY_DELAY  # no 'Retry-After': 30 s (and Workday's spacing)
+
+
+def test_workday_is_asked_slowly_and_patiently(monkeypatch):
+    """24 Nov 2026: 9 Workday websites lost to 'HTTP 429' in one scan. Its requests are now 2.5 s apart at least (all its
+    clusters together), and a 'slow down' is waited out up to 5 times; any other website keeps the usual 2 retries."""
+    from jobfinder import web
+    from jobfinder.config import CONFIG_DEFAULT, run_config
+    now, slept = [1000.0], []
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    monkeypatch.setattr(web.time, "sleep", lambda s: (slept.append(s), now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(web, "check_url", lambda u: (True, ""))
+    monkeypatch.setattr(web, "_PACE", {})
+
+    class R:
+        def __init__(self, code):
+            self.status_code, self.text, self.encoding = code, "<p>ok</p>", "utf-8"
+            self.headers = {"content-type": "text/html; charset=utf-8", "Retry-After": "10"}
+
+    def fetcher(answers):
+        f = web.Fetcher({**run_config(CONFIG_DEFAULT), "retries": 2, "delay": 0.0, "respect_robots": False})
+        monkeypatch.setattr(f, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
+        monkeypatch.setattr(f.s, "request", lambda m, u, **k: answers.pop(0))
+        return f
+    wd = fetcher([R(429)] * 4 + [R(200)])
+    assert wd.get("https://valeo.wd3.myworkdayjobs.com/wday/cxs/valeo/x/jobs").status_code == 200  # the 5th answer
+    other = fetcher([R(429)] * 4 + [R(200)])
+    try:
+        other.get("https://careers.example.fr/jobs")
+        raise AssertionError("an ordinary website keeps 2 retries")
+    except ConnectionError as e:
+        assert "429" in str(e)
+    slept.clear()
+    two = fetcher([R(200), R(200)])
+    two.get("https://a.wd3.myworkdayjobs.com/x")
+    two.get("https://b.wd5.myworkdayjobs.com/y")
+    assert slept and slept[-1] >= web.WORKDAY_DELAY - 0.01  # two Workday websites: one pace
+
+
+def test_workday_refusing_every_request_for_ten_minutes_is_left_alone_then_asked_again(monkeypatch):
+    """26 Nov 2026: Workday's anti-bot protection answered every request with a challenge (HTTP 429, 'cf-mitigated:
+    challenge'). Waited out politely, never bypassed; after 10 minutes of refusals the remaining Workday websites stop at
+    once with the reason (no 20-minute wait each), and Workday is asked again 10 minutes later (their second try)."""
+    from jobfinder import web
+    from jobfinder.config import CONFIG_DEFAULT, run_config
+    from jobfinder.web import AccessError
+    now, notes = [1000.0], []
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    monkeypatch.setattr(web.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(web, "check_url", lambda u: (True, ""))
+    monkeypatch.setattr(web, "_PACE", {})
+
+    class R:
+        def __init__(self, code):
+            self.status_code, self.text, self.encoding = code, "<p>ok</p>", "utf-8"
+            self.headers = {"content-type": "text/html; charset=utf-8", "cf-mitigated": "challenge"} if code == 429 else \
+                {"content-type": "text/html; charset=utf-8"}
+
+    asked = []
+
+    def fetcher(answer):
+        f = web.Fetcher({**run_config(CONFIG_DEFAULT), "retries": 2, "delay": 0.0, "respect_robots": False}, notes.append)
+        monkeypatch.setattr(f, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
+        monkeypatch.setattr(f.s, "request", lambda m, u, **k: (asked.append(u), R(answer(u)))[1])
+        return f
+    refuse = fetcher(lambda u: 429)
+    for site in ("a", "b", "c", "d", "e"):  # each website's list, refused: waited out 30-150 s a try
+        try:
+            refuse.get(f"https://{site}.wd3.myworkdayjobs.com/wday/cxs/{site}/x/jobs")
+        except (AccessError, ConnectionError) as e:
+            last = str(e)
+        if "not asked again" in last:
+            break
+    assert "anti-bot protection" in last and "HTTP 429" in last and now[0] - 1000.0 < 1500  # given up after ~10 min
+    assert any("anti-bot protection holds the app's requests" in n for n in notes)
+    before = len(asked)
+    try:  # the next Workday website: not asked at all
+        refuse.get("https://f.wd5.myworkdayjobs.com/wday/cxs/f/x/jobs")
+        raise AssertionError("Workday is left alone for a while")
+    except AccessError as e:
+        assert "not asked again" in str(e) and len(asked) == before
+    assert fetcher(lambda u: 200).get("https://other.example.fr/jobs").status_code == 200  # other websites go on
+    now[0] += web.WORKDAY_GIVE_UP + 1  # 10 minutes later (the second tries): asked again, and it answers
+    assert fetcher(lambda u: 200).get("https://f.wd5.myworkdayjobs.com/wday/cxs/f/x/jobs").status_code == 200
+    assert not web._REFUSED
 
 
 def test_a_secure_connection_cut_by_the_network_is_tried_again_and_a_bad_certificate_is_not(monkeypatch):
@@ -320,3 +405,28 @@ def test_a_secure_connection_cut_by_the_network_is_tried_again_and_a_bad_certifi
         assert False
     except ConnectionError as e:
         assert "secure connection failed (network)" in str(e)  # not blamed on the website's certificate
+
+
+def test_a_moved_career_page_on_a_careers_sub_site_and_a_job_board_page_are_found():
+    """26 Nov 2026: Quobly's '/careers' is gone, its home page links 'https://careers.quobly.io' (a sub-site, no path);
+    Synchrone's career page shows no offer but links its HelloWork company page. Both are read now."""
+    from jobfinder.crawler import company_board_page, suggest_page
+
+    class F:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def get(self, u):
+            return type("R", (), {"text": self.pages.get(u, "<html></html>")})()
+
+        def robots_ok(self, u):
+            return True
+    f = F({"https://www.quobly.io/": '<a href="/careers">Careers</a> <a href="https://careers.quobly.io">Join us</a>',
+           "https://careers.quobly.io": "<h1>Open positions</h1><a href='/jobs/1'>Engineer</a>"})
+    assert suggest_page(f, "https://www.quobly.io/careers").rstrip("/") == "https://careers.quobly.io"
+    g = F({"https://www.synchrone.fr/fr/carrieres/": '<a href="https://www.hellowork.com/fr-fr/entreprises/synchrone-100336.html">'
+                                                     'Nos offres</a><a href="https://www.linkedin.com/company/synchrone-fr/jobs">in</a>'})
+    assert company_board_page(g, "https://www.synchrone.fr/fr/carrieres/") == \
+        "https://www.hellowork.com/fr-fr/entreprises/synchrone-100336.html"
+    two = F({"https://x.fr/": '<a href="https://a.welcomekit.co">A</a><a href="https://b.welcomekit.co">B</a>'})
+    assert company_board_page(two, "https://x.fr/") == ""  # two companies: not this one's own page

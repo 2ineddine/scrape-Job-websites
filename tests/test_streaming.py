@@ -388,3 +388,147 @@ def test_a_website_s_second_try_that_fails_never_skips_the_end_of_the_scan(db, m
         assert len(jobs) == 2 and not [j for j in jobs if j.status == "new"]
         assert sum((j.reason or "").startswith("duplicate") for j in jobs) == 1  # the closing merge ran
         assert all(x.health is not None for x in s.query(store.Source))  # the closing notes were written
+
+
+def test_workday_websites_are_read_one_at_a_time_beside_the_others(db, monkeypatch):
+    """26 Nov 2026: Workday paces all its websites together; read four at a time, each had a quarter of that pace and
+    stopped at its 20-minute limit half read (Sanofi). They are read one after another, in a lane of their own, while the
+    other websites are read in parallel as before (a Workday site known by its address or by its platform found earlier)."""
+    with db() as s:
+        for k in range(3):
+            s.add(store.Source(url=f"https://t{k}.wd3.myworkdayjobs.com/fr-FR/Careers", label=f"WD {k}"))
+            s.add(store.Source(url=f"https://site{k}.fr/careers", label=f"Site {k}"))
+        # a company's own page read through Workday at an earlier session: the websites are loaded again each session
+        # (platform empty), the site memory remembers it
+        s.add(store.Source(url="https://www.big.com/fr-fr/careers/jobsearch", label="Big", platform=""))
+        s.add(store.SiteMemory(url="https://www.big.com/fr-fr/careers/jobsearch", last_platform="workday"))
+        s.commit()
+        wd = {x.id for x in s.query(store.Source) if "WD" in x.label or x.label == "Big"}
+        ids = [x.id for x in s.query(store.Source)]
+    lock, now, most, seen = threading.Lock(), {"wd": 0, "all": 0}, {"wd": 0, "all": 0}, []
+
+    def fake_source(sid, cfg, fetcher, prog, t0):
+        with lock:
+            seen.append(sid)
+            for k in ("wd", "all") if sid in wd else ("all",):
+                now[k] += 1
+                most[k] = max(most[k], now[k])
+        time.sleep(0.15)
+        with lock:
+            for k in ("wd", "all") if sid in wd else ("all",):
+                now[k] -= 1
+        with db() as s:
+            src = s.get(store.Source, sid)
+            src.status, src.last_scan, src.platform = "completed", datetime.utcnow(), "workday" if sid in wd else "generic"
+            s.commit()
+
+    monkeypatch.setattr(scan, "scan_source", fake_source)
+    for name in ("lock_scan", "unlock_scan"):
+        monkeypatch.setattr(scan, name, lambda: None)
+    monkeypatch.setattr(scan, "keep_recent_offers", lambda s: 0)
+    monkeypatch.setattr(store, "scan_owner", lambda: None)
+    with db() as s:
+        assert scan.workday_sites(s, ids) == wd
+    scan.run_scan(ids, {**CONFIG_DEFAULT, "date_preset": "Last 7 days"}, PROFILE_DEFAULT, scan.Progress())
+    assert sorted(seen) == sorted(ids) and most["wd"] == 1 and most["all"] >= 3
+    with db() as s:  # remembered for the next session
+        assert {m.url for m in s.query(store.SiteMemory) if m.last_platform == "workday"} == \
+            {x.url for x in s.query(store.Source) if x.id in wd}
+
+
+# ---------------------------------------------------------------------------------------------- memory: browsers in a scan
+class _FakeBrowser:
+    def __init__(self, log):
+        self.log = log
+
+    def new_context(self, **kw):
+        class Ctx:
+            def route(self, *a):
+                pass
+
+            def new_page(self):
+                return object()
+        return Ctx()
+
+    def close(self):
+        self.log.append("close")
+
+
+def test_ai_browser_reader_waits_for_one_of_the_scans_browser_places(monkeypatch):
+    """26 Nov 2026: the AI browser reader started its own browser beside the two the list rendering may hold; 4 websites in
+    parallel took the isolated scan past 1.7 GB. It now waits for one of the same places (web.SCAN_BROWSERS)."""
+    import contextlib
+    import playwright.sync_api as pw_api
+    from jobfinder import browser as B, crawler, web
+
+    assert crawler._BROWSERS is web.SCAN_BROWSERS  # the list rendering and the AI reader share them
+    launched = []
+
+    class PW:
+        class chromium:
+            @staticmethod
+            def launch():
+                launched.append(time.time())
+                raise RuntimeError("no real browser in this test")
+
+    @contextlib.contextmanager
+    def fake_sync_playwright():
+        yield PW()
+
+    monkeypatch.setattr(pw_api, "sync_playwright", fake_sync_playwright)
+    monkeypatch.setattr(B, "SessionLocal", contextlib.nullcontext)
+    st = type("St", (), {"platform": ""})()
+    errors = []
+
+    def read():
+        try:
+            list(B.crawl_ai(None, "https://example.com/jobs", {"max_details_per_source": 5}, set(), st))
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    web.SCAN_BROWSERS.acquire()
+    web.SCAN_BROWSERS.acquire()  # both places taken by two list renderings
+    t = threading.Thread(target=read)
+    try:
+        t.start()
+        time.sleep(0.4)
+        assert launched == []  # waits: no third browser
+        web.SCAN_BROWSERS.release()
+        t.join(5)
+        assert len(launched) == 1 and errors == ["no real browser in this test"]
+    finally:
+        web.SCAN_BROWSERS.release()
+        t.join(5)
+    assert web.SCAN_BROWSERS.acquire(blocking=False) and web.SCAN_BROWSERS.acquire(blocking=False)  # its place is given back
+    web.SCAN_BROWSERS.release()
+    web.SCAN_BROWSERS.release()
+
+
+def test_job_page_browser_is_started_afresh_after_its_page_quota(monkeypatch):
+    """26 Nov 2026: the one browser kept for a whole scan's job pages grew from 230 to 500 MB in 35 minutes. It is now closed
+    and started again every Renderer.RENEW_AFTER pages; every page is still read."""
+    import playwright.sync_api as pw_api
+    from jobfinder import browser as B
+
+    log = []
+
+    class PW:
+        def __init__(self):
+            self.chromium = self
+
+        def launch(self):
+            log.append("launch")
+            return _FakeBrowser(log)
+
+        def stop(self):
+            log.append("stop")
+
+    monkeypatch.setattr(pw_api, "sync_playwright", lambda: type("SP", (), {"start": lambda self: PW()})())
+    monkeypatch.setattr(B, "_read_job", lambda pg, url, f, cfg: {"url": url})
+    monkeypatch.setattr(B.Renderer, "RENEW_AFTER", 3)
+    r = B.Renderer({}, None)
+    got = [r.get(f"https://example.com/job/{i}") for i in range(7)]
+    assert [g["url"] for g in got] == [f"https://example.com/job/{i}" for i in range(7)]
+    assert log == ["launch", "close", "stop", "launch", "close", "stop", "launch"]  # pages 1-3, 4-6, then 7
+    r.close()
+    assert log[-2:] == ["close", "stop"]

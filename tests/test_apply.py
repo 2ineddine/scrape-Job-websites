@@ -197,12 +197,57 @@ CODE = """<html><body><h1>Vérifiez votre e-mail</h1><form action="form.html" me
 OFFER = '<html><body><h1>Ingénieur IA</h1><p>Missions...</p><a href="login.html">Postuler</a></body></html>'
 
 
+REFUSING_LOGIN = """<html><body><h1>Espace candidat</h1><div class=error id=err></div><form onsubmit="document.getElementById(
+'err').innerText = 'Identifiant ou mot de passe incorrect'; return false;"><label for=e>Adresse e-mail</label><input id=e name=email
+type=email><label for=p>Mot de passe</label><input id=p name=pw type=password><button type=submit>Se connecter</button></form>
+<a href="signup.html">Créer un compte</a></body></html>"""
+
+
+def test_a_button_the_rules_refuse_is_never_pressed_even_when_an_ai_reading_chooses_it(tmp_path, window, monkeypatch):
+    """Coexya (26 Nov 2026): the CV read, its form not shown yet, an AI reading of the offer page chose 'Créer une alerte'
+    as the way to apply, and the app pressed it. An AI's (or a remembered) choice now passes the rules' 'never an
+    application' list too: a job alert, a share, LinkedIn, a spontaneous application."""
+    import json
+    from jobfinder import claude_forms as cf
+    (tmp_path / "offer.html").write_text('<html><body><h1>Développeur SIG</h1><p>Nos missions…</p>'
+                                         '<button onclick="location.href=\'alert.html\'">Créer une alerte</button></body></html>',
+                                         encoding="utf-8")
+    (tmp_path / "alert.html").write_text("<html><body><h1>Alerte créée</h1></body></html>", encoding="utf-8")
+
+    class Block:
+        type = "text"
+
+        def __init__(self, t):
+            self.text = t
+
+    class Client:
+        def __init__(self, api_key):
+            self.beta = self
+            self.messages = self
+
+        def create(self, **kw):
+            text = kw["messages"][0]["content"]
+            key = next(line.split("key=")[1].split(" text=")[0].strip("'\"") for line in text.splitlines()
+                       if "Créer une alerte" in line)
+            r = type("R", (), {})()
+            r.stop_reason, r.content = "end_turn", [Block(json.dumps({"page_kind": "offer_page", "fields": [],
+                                                                       "button": key, "button_role": "apply"}))]
+            return r
+    monkeypatch.setattr(cf.anthropic, "Anthropic", Client)
+    window.open("a1", (tmp_path / "offer.html").as_uri(), _job(ai_key="sk-ant-test"))
+    st = _wait(window, "a1")
+    assert not any("alerte" in x.lower() for x in st["steps"]) and "alert.html" not in (st.get("final") or ""), st
+    assert st["state"] == "no_form", st  # nothing pressed: never 'the app pressed Apply and the application did not open'
+
+
 def _site(tmp_path, captcha=False, stuck=False):
     (tmp_path / "offer.html").write_text(OFFER, encoding="utf-8")
     login = LOGIN.replace("type=submit>Se connecter", "type=button>Se connecter") if stuck else LOGIN
     (tmp_path / "login.html").write_text(login, encoding="utf-8")
     (tmp_path / "signup.html").write_text(SIGNUP.replace(
-        "CAPTCHA", '<div class="g-recaptcha" data-sitekey="x"></div>' if captcha else ""), encoding="utf-8")
+        # a widget on screen, as reCAPTCHA draws it (304 x 78)
+        "CAPTCHA", '<div class="g-recaptcha" data-sitekey="x" style="width:304px;height:78px"></div>' if captcha else ""),
+        encoding="utf-8")
     (tmp_path / "code.html").write_text(CODE, encoding="utf-8")
     (tmp_path / "form.html").write_text(FORM, encoding="utf-8")
     return (tmp_path / "offer.html").as_uri()
@@ -228,7 +273,9 @@ def _job(**kw):
 def window(tmp_path):
     pytest.importorskip("playwright.sync_api")
     from jobfinder.apply import ApplyWindow
-    return ApplyWindow(tmp_path / "profile", headless=True, accounts_path=tmp_path / "accounts.json")
+    w = ApplyWindow(tmp_path / "profile", headless=True, accounts_path=tmp_path / "accounts.json")
+    yield w
+    w.close()  # its browser closed: the next tests never pile up browsers
 
 
 def test_an_account_is_created_once_then_used_for_the_next_applications(tmp_path, window):
@@ -436,6 +483,9 @@ def test_the_apply_button_is_the_surest_one_and_never_the_one_that_sends_a_form(
     assert rank("Postuler", submits=True, formFields=3) is None and rank("Postuler", submits=True, formFile=True) is None
     assert rank("Postuler", submits=True, formFields=0) == 1  # a form of its own (no fields): it only opens the next page
     assert rank("S'inscrire et postuler à cette offre", tag="a") == 1  # Chronopost
+    # LURPA (a lab page, 26 Nov 2026): its only way to apply; found by an AI reading on 22 Nov, not on 26 Nov
+    assert rank("PROPOSER SA CANDIDATURE OU DEMANDER DES RENSEIGNEMENTS", tag="a", href="/fr/contacter") == 1
+    assert rank("Proposer une candidature spontanée", tag="a") is None
     # the platform's own mark in the code, whatever the words (Teamtailor: 'Join your next adventure', 'Façonne ta place !')
     assert rank("Join your next adventure", hint="click->careersite--jobs--form-overlay#showFormOverlay ") == 2
     assert rank("Partager la page", hint="click->common--dropdown#toggle trigger-dropdown-2") is None
@@ -486,6 +536,47 @@ def test_a_cookie_banner_is_refused_then_the_application_opens(tmp_path, window)
     assert any("cookie" in x for x in st["steps"])
 
 
+def test_the_scan_refuses_a_cookie_banner_covering_a_list_s_next_page_control(tmp_path, monkeypatch):
+    """Groupama, 26 Nov 2026: 596 offers, 10 a page, turned by a script's 'Suivant →' at the bottom of the list. Its cookie
+    banner ('Tout refuser' / 'Autoriser tous les cookies') covered that control, and the scan's browser only looked for an
+    'Accepter' button: every click timed out, 10 offers were read. The scan now refuses the optional cookies, as the
+    application window does, and turns the pages."""
+    from bs4 import BeautifulSoup
+    from jobfinder import crawler
+    (tmp_path / "list.html").write_text("""<html><head><meta charset="utf-8"></head><body style="margin:0"><h1>Nos offres</h1>
+    <ul id=list></ul>
+    <div style="height:900px"></div><a id=nx role=button rel=next aria-label="Page suivante">Suivant →</a>
+    <div id=cmp style="position:fixed;left:0;right:0;bottom:0;height:65%;background:#fff;z-index:10">Cookies
+    <button onclick="location.href='accepted.html'">Autoriser tous les cookies</button>
+    <button onclick="document.getElementById('cmp').remove()">Tout refuser</button></div>
+    <script>let p = 0;
+    function show() { document.getElementById('list').innerHTML = [...Array(10).keys()].map(i =>
+        `<li><a href="details-offre?jobid=${p * 10 + i}">Ingénieur IA ${p * 10 + i} H/F</a></li>`).join('');
+      if (p == 2) document.getElementById('nx').remove(); }
+    show(); document.getElementById('nx').onclick = () => { p += 1; show(); };</script></body></html>""", encoding="utf-8")
+    (tmp_path / "accepted.html").write_text("<html><body>cookies accepted</body></html>", encoding="utf-8")
+    import functools
+    import http.server
+    import threading
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(tmp_path)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(crawler, "check_url", lambda u: (True, ""))  # a page on this computer (the scan reads public ones)
+    monkeypatch.setattr(crawler, "browser_guard", lambda f: (lambda route: route.continue_()))
+    f = type("F", (), {"robots_ok": lambda self, u: True, "note": lambda self, m: None})()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/list.html"
+    try:
+        html, _ = crawler.render_js(f, url, {"timeout": 20, "_more_clicks": 80})
+    finally:
+        srv.shutdown()
+    assert html and "cookies accepted" not in html  # never the banner's 'accept'
+    links = crawler._job_links(BeautifulSoup(html, "html.parser"), url, set())
+    assert len(links) == 30, links  # the three pages
+
+
 def test_a_form_whose_fields_the_app_does_not_know_is_never_sent(tmp_path, window):
     url = _pages(tmp_path, offer="""<html><body><h1>Data Scientist</h1>
 <form onsubmit="location.href='sent.html'; return false;"><label for=a>Votre identité</label><input id=a>
@@ -531,6 +622,34 @@ def test_cv_first_websites_and_gone_offers_are_said_plainly(tmp_path, window):
     window.open("g1", url, _job())
     st = _wait(window, "g1")
     assert st["state"] == "gone", st
+    # said in the page's text only (SuccessFactors, Greiner on 26 Nov 2026): the offer is closed, not 'no form found'
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    url = _pages(closed, offer="""<html><head><title>Job Details | Greiner</title></head><body><a href="/search">Explore all
+Jobs</a> <a href="/search/?jobAlerts=true">Create Job Alert</a> <button>Search Jobs</button><div class="jobDisplay"><p>You can't view
+this job because it's not available at this time.</p></div><a href="/imprint">Imprint</a></body></html>""")
+    window.open("g2", url, _job())
+    st = _wait(window, "g2")
+    assert st["state"] == "gone", st
+
+
+def test_a_cv_the_website_could_not_read_is_said_plainly(tmp_path, window):
+    """Coexya / cvcatcher (26 Nov 2026): the CV given, the website's CV reader answers 'Nous n'avons pas pu traiter votre CV',
+    only 'Réessayer' left. The app said 'the application did not open'; it now says the website could not read the CV."""
+    cv = tmp_path / "2bae9305354979c511eb9168.pdf"
+    cv.write_bytes(b"%PDF-1.4 test")
+    page = """<html><body><h1>Développeur SIG</h1>APPLY<h2>Postuler en un clic</h2>
+<div id=box><label>Charger mon CV <input id=cv type=file onchange="document.getElementById('box').innerHTML =
+'<h3>Analyse CV</h3><p>Nous n\\'avons pas pu traiter votre CV. Merci de réessayer avec un autre fichier.</p>' +
+'<button onclick=location.reload()>Réessayer</button>'"></label></div></body></html>"""
+    # with the offer's own 'Postulez' (it only scrolls to the CV field, as on Coexya), and with the CV field alone
+    for uid, apply in (("r1", "<button onclick=\"document.getElementById('cv').scrollIntoView()\">Postulez à cette offre dès "
+                                "maintenant !</button>"), ("r2", "")):
+        url = _pages(tmp_path / uid if (tmp_path / uid).mkdir() is None else tmp_path, offer=page.replace("APPLY", apply))
+        window.open(uid, url, _job(cv_path=str(cv)))
+        st = _wait(window, uid)
+        assert st["state"] == "needs_user" and "could not read the CV" in st["message"], st
+        assert "pas pu traiter votre CV" in st["message"] and "CV attached" in st["steps"], st
 
 
 def test_an_application_form_that_also_makes_the_account_is_filled_never_sent(tmp_path):
@@ -673,17 +792,20 @@ def test_a_field_hidden_since_the_last_reading_never_takes_another_field_s_place
 
 def test_an_account_form_sent_by_enregistrer_and_a_form_left_unsent_is_redone(tmp_path, window):
     """SNCF (19 Nov 2026): the account form's button says 'Enregistrer' (an input of type button). And an account whose
-    form was filled but never sent is no account: the next visit opens 'create an account' again (same password), it does
-    not try to sign in with it."""
+    form was filled but never sent is no account: the next visit tries its sign-in once (the user may have made it by hand,
+    26 Nov 2026), and refused, opens 'create an account' again (same password)."""
     from jobfinder.apply import account, load_accounts, site_of
     url = _site(tmp_path)
     (tmp_path / "signup.html").write_text(
         SIGNUP.replace("CAPTCHA", "").replace('<button type=submit>Créer mon compte</button>',
                                               '<input type=button value="Enregistrer" onclick="this.form.submit()">'),
         encoding="utf-8")
+    (tmp_path / "login.html").write_text(REFUSING_LOGIN, encoding="utf-8")  # no account there: the password is refused
     first = account(site_of(url), AP["email"], create=True, path=tmp_path / "accounts.json")  # filled earlier, never sent
     window.open("r1", url, _job(allow_terms=True))
     st = _wait(window, "r1")
+    # 26 Nov 2026: a sign-in is tried first (the user may have made the account by hand); refused, the form is redone
+    assert any("making it" in x for x in st["steps"]), st["steps"]
     assert st["state"] == "needs_code", st  # 'Enregistrer' pressed: the website asks the code
     assert any("opening 'create an account'" in x for x in st["steps"]) and any("creating the account" in x for x in st["steps"])
     acct = load_accounts(tmp_path / "accounts.json")[site_of(url)]
@@ -708,7 +830,7 @@ def test_successfactors_account_form_its_privacy_statement_and_its_postuler_butt
     pressed."""
     from jobfinder.apply import load_accounts
     url = _site(tmp_path)
-    (tmp_path / "login.html").write_text(LOGIN, encoding="utf-8")
+    (tmp_path / "login.html").write_text(REFUSING_LOGIN, encoding="utf-8")  # no account there yet: a sign-in is refused
     (tmp_path / "signup.html").write_text("""<html><body><h1>Créer un compte</h1><form action="code.html" method="get"
 onsubmit="if (!window.ok) { document.title = 'REFUSED'; return false; }">
 <label for=u>E-mail : *</label><input id=u name=username><label for=u2>Resaisissez l'adresse e-mail : *</label><input id=u2>
@@ -959,6 +1081,51 @@ return false;"><label for=e>Adresse e-mail</label><input id=e type=email><label 
     st = _wait(window, "rp1")
     assert st["state"] == "filled", st
     assert [x for x in st["steps"] if x == "'Postuler'"] == ["'Postuler'", "'Postuler'"], st["steps"]
+
+
+def test_signed_in_with_the_user_s_account_an_ai_reading_of_an_account_form_is_not_believed(tmp_path, window, monkeypatch):
+    """IBM (26 Nov 2026): signed in with the user's account, 'Apply now' again: the next page (an identity check) was read by
+    an AI as an account form, and the app said 'click the website's button that creates the account'. Signed in with an
+    account the user has, the rules seeing no account form there: the page is the user's to finish, nothing filled."""
+    import json
+    from jobfinder import claude_forms as cf
+    from jobfinder.apply import account, set_account, site_of
+    url = _pages(tmp_path, offer="""<html><body><h1>Data Scientist</h1><a href="#" onclick="location.href =
+(sessionStorage.getItem('in') ? 'verify.html' : 'login2.html'); return false;">Apply now</a></body></html>""",
+                 login2="""<html><body><h1>Sign in</h1><form onsubmit="sessionStorage.setItem('in', '1'); location.href='offer.html';
+return false;"><label for=e>Email</label><input id=e type=email><label for=p>Password</label>
+<input id=p type=password><button type=submit>Sign in</button></form></body></html>""",
+                 verify="""<html><body><h1>Verify it's you</h1><p>We will send a code to the email address of your IBMid.</p>
+<label for=m>Email</label><input id=m type=email value=""><button onclick="location.href='created.html'">Continue</button>
+</body></html>""")
+    account(site_of(url), AP["email"], create=True, path=tmp_path / "accounts.json")
+    set_account(site_of(url), tmp_path / "accounts.json", state="created")
+
+    class Block:
+        type = "text"
+
+        def __init__(self, t):
+            self.text = t
+
+    class Client:
+        def __init__(self, api_key):
+            self.beta = self
+            self.messages = self
+
+        def create(self, **kw):
+            text = kw["messages"][0]["content"]
+            key = next((line.split("key=")[1].split(" text=")[0].strip("'\"") for line in text.splitlines()
+                        if "Continue" in line and "key=" in line), "")
+            r = type("R", (), {})()
+            r.stop_reason, r.content = "end_turn", [Block(json.dumps({"page_kind": "sign_up", "fields": [], "button": key,
+                                                                       "button_role": "create_account"}))]
+            return r
+    monkeypatch.setattr(cf.anthropic, "Anthropic", Client)
+    window.open("ib1", url, _job(ai_key="sk-ant-test"))
+    st = _wait(window, "ib1")
+    assert st["state"] == "needs_user" and st["message"].startswith("Signed in with your account"), st
+    assert "Verify it's you" in st["message"] and not st.get("filled"), st
+    assert not any(x.startswith("creating the account") for x in st["steps"]), st["steps"]
 
 
 def test_a_link_from_the_email_sets_the_account_s_password_in_the_window(tmp_path, window):
@@ -1640,3 +1807,327 @@ def test_the_phone_s_country_is_set_to_france(tmp_path):
         br.close()
     assert "phone" in done and trig == "FR", (done, trig)
     assert cc == "France (+33)", cc
+
+
+def test_the_same_company_s_account_is_found_under_its_other_address(tmp_path):
+    """The user's report (26 Nov 2026): 'sometimes it creates a new account instead of signing in'. Akkodis' offers lead
+    to 'akka-cand.talent-soft.com', its account was made on 'talentsoft.akka-technologies.com'; Dassault, Arkéa the same.
+    Workday and SuccessFactors keep one account per company tenant."""
+    from jobfinder.apply import account
+    path = tmp_path / "accounts.json"
+    for site in ("talentsoft.akka-technologies.com", "dassault-aviation-cand.talent-soft.com", "recrutement.arkea.com",
+                 "login.ibm.com", "sanofi.wd3.myworkdayjobs.com", "career5.successfactors.eu/atos"):
+        account(site, "me@example.org", create=True, path=path)
+    find = lambda h: (account(h, "me@example.org", path=path) or {}).get("password")
+    assert find("akka-cand.talent-soft.com") == find("talentsoft.akka-technologies.com")
+    assert find("carriere.dassault-aviation.com") == find("dassault-aviation-cand.talent-soft.com")
+    assert find("cmarkea-recrute.talent-soft.com") == find("recrutement.arkea.com")
+    assert find("careers.ibm.com") == find("login.ibm.com")
+    assert find("nvidia.wd5.myworkdayjobs.com") is None and find("career5.successfactors.eu/alstom") is None
+    assert find("jobs.lever.co") is None and find("orange.jobs") is None
+
+
+def test_an_account_never_made_by_the_app_is_signed_in_first_then_made(tmp_path, window):
+    """Workday (26 Nov 2026): the app asks the user to press 'Create Account' with its password; the account stays
+    'creating' in the app. At the next visit the app signs in first; only a refused sign-in leads to the account form."""
+    from jobfinder.apply import account, site_of
+    url = _pages(tmp_path, offer="""<html><body><h1>Sign In</h1><div id=err></div><form onsubmit="document.getElementById('err')
+.innerText = 'Wrong email or password'; return false;"><label for=e>Email Address</label><input id=e type=email><label for=p>
+Password</label><input id=p type=password><button type=submit>Sign In</button></form><a href="new.html">Create Account</a>
+</body></html>""", new="""<html><body><h1>Create Account</h1><form onsubmit="return false;"><label for=e>Email Address</label>
+<input id=e type=email><label for=p>Password</label><input id=p type=password><label for=p2>Verify New Password</label>
+<input id=p2 type=password><button type=submit>Create Account</button></form></body></html>""")
+    account(site_of(url), AP["email"], create=True, path=tmp_path / "accounts.json")  # 'creating'
+    window.open("ct1", url, _job(dry_run=False))
+    st = _wait(window, "ct1")
+    steps = " | ".join(st["steps"])
+    assert "signing in" in steps and "making it" in steps and "create an account" in steps, steps
+
+
+def test_an_email_already_used_leads_to_the_sign_in_never_a_second_account(tmp_path, window):
+    """After the account form, 'Un compte existe déjà avec cette adresse e-mail': the app signs in instead."""
+    from jobfinder.apply import load_accounts, site_of
+    url = _pages(tmp_path, offer="""<html><body><h1>Créer mon compte</h1><form onsubmit="location.href='exists.html'; return false;">
+<label for=e>E-mail</label><input id=e type=email><label for=p>Mot de passe</label><input id=p type=password>
+<label for=p2>Confirmer le mot de passe</label><input id=p2 type=password><button type=submit>Créer mon compte</button></form>
+</body></html>""", exists="""<html><body><p class=error>Un compte existe déjà avec cette adresse e-mail.</p>
+<a href="login.html">Se connecter</a></body></html>""", login="""<html><body><h1>Connexion</h1><form onsubmit="location.href=
+'form.html'; return false;"><label for=e>E-mail</label><input id=e type=email><label for=p>Mot de passe</label>
+<input id=p type=password><button type=submit>Se connecter</button></form></body></html>""")
+    window.open("ex1", url, _job())
+    st = _wait(window, "ex1")
+    assert "the website says an account exists for this email: signing in instead" in st["steps"], st["steps"]
+    assert load_accounts(tmp_path / "accounts.json")[site_of(url)]["state"] in ("exists", "created"), st
+
+
+def test_an_offer_whose_address_now_leads_to_the_home_page_is_said_closed(tmp_path, window):
+    # Talentsoft (26 Nov 2026): a closed offer's address redirects to accueil.aspx; never a sign-in there
+    import functools
+    import http.server
+    import threading
+    (tmp_path / "offre").mkdir()
+    (tmp_path / "fr").mkdir()
+    (tmp_path / "offre" / "123.html").write_text("<html><body><script>location.replace('/fr/')</script></body></html>",
+                                                 encoding="utf-8")
+    (tmp_path / "fr" / "index.html").write_text("""<html><body><h1>Bienvenue</h1><a href="/login.html">Se connecter</a>
+<a href="/offre/123.html">Nos offres</a></body></html>""", encoding="utf-8")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path))
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        window.open("h1", f"http://127.0.0.1:{srv.server_port}/offre/123.html", _job())
+        st = _wait(window, "h1")
+        assert st["state"] == "gone" and "home page" in st["message"], st
+    finally:
+        srv.shutdown()
+
+
+def test_the_application_opens_in_the_app_s_own_browser_beside_the_app(tmp_path, monkeypatch):
+    """26 Nov 2026: 'fill' opens the offer in the browser that shows the app (its control port, on this computer only), in
+    a tab beside the app's; the window only ever disconnects from it, never closes it."""
+    pytest.importorskip("playwright.sync_api")
+    import socket
+    from playwright.sync_api import sync_playwright
+    from jobfinder import apply as A
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    monkeypatch.setattr(A, "CDP_PORT", port)
+    (tmp_path / "app.html").write_text("<html><head><title>Job Finder</title></head><body>app</body></html>", encoding="utf-8")
+    monkeypatch.setattr(A, "APP_URL", (tmp_path / "app.html").as_uri())
+    offer = _site(tmp_path)
+    with sync_playwright() as pw:
+        exe = pw.chromium.executable_path
+    w = A.ApplyWindow(tmp_path / "browser", headless=False, accounts_path=tmp_path / "accounts.json")
+    w.browser_args = ("--headless=new",)
+    try:
+        w.open("s1", offer, _job(dry_run=True))
+        st = _wait(w, "s1")
+        assert st["state"] != "error", st
+        assert A._cdp_up()  # started by the window, with the app's page
+        with sync_playwright() as pw:
+            b = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+            urls = [p.url for c in b.contexts for p in c.pages]
+            assert len(b.contexts) == 1 and any(u.endswith("app.html") for u in urls) and \
+                any(u.endswith(("offer.html", "login.html", "signup.html", "form.html")) for u in urls), urls
+            b.close()  # disconnects only
+        assert A._cdp_up()
+    finally:
+        w.close()  # disconnects only: the browser is still there
+        if A._cdp_up():
+            with sync_playwright() as pw:
+                b = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                b.new_browser_cdp_session().send("Browser.close")
+    assert exe
+
+
+def test_a_two_step_verification_setup_is_left_to_the_user_and_said(tmp_path, window):
+    """IBM (26 Nov 2026), after a correct sign-in: 'Inscription à l'authentification multifacteur', choose a verification
+    method. A security choice on the user's own account: never made by the app, said plainly (never 'no form')."""
+    url = _pages(tmp_path, offer="""<html><head><title>IBM</title></head><body><h1>Inscription à l'authentification
+multifacteur</h1><p>Choisissez une méthode de vérification pour l'authentification multifacteur.</p>
+<a href="app.html">Application IBM Security Verify</a><a href="mail.html">E-mail : code d'accès envoyé à votre adresse</a>
+</body></html>""")
+    window.open("m1", url, _job())
+    st = _wait(window, "m1")
+    assert st["state"] == "needs_user" and "two-step verification" in st["message"] and "never" in st["message"], st
+    assert window.pages["m1"].url.endswith("offer.html")  # no method chosen
+
+
+def test_an_application_form_keeping_the_cv_of_the_account_and_asking_the_letter_is_no_cv_start(tmp_path, window):
+    """SFR (26 Nov 2026), signed in: 'Joindre le CV actuel de mon espace personnel' chosen, 'Lettre de motivation*' the
+    only file field. An application form waiting for the letter (attached when the offer has one), never 'starts with
+    your CV'."""
+    form = """<html><body><h1>Postuler à l'offre</h1><h2>Vos informations</h2><p>Nom : B</p>
+<form action="sent.html"><h2>Documents</h2>
+<label><input type=radio name=cv value=old checked> Joindre le CV actuel de mon espace personnel</label>
+<label><input type=radio name=cv value=new> Joindre un nouveau CV</label>
+<label for=lm>Lettre de motivation* :</label><input id=lm name=lm type=file required>
+<button type=button>Annuler</button><button type=submit>Valider</button></form></body></html>"""
+    url = _pages(tmp_path, offer=form)
+    window.open("l1", url, _job())
+    st = _wait(window, "l1")
+    assert st["state"] == "nothing" and "CV kept in your space" in st["message"] and "cover letter" in st["message"], st
+    letter = tmp_path / "Lettre.pdf"
+    letter.write_bytes(b"%PDF-1.4 letter")
+    two = tmp_path / "two"
+    two.mkdir()
+    window.open("l2", _pages(two, offer=form), _job(letter_path=str(letter)))
+    st = _wait(window, "l2")
+    assert st["state"] == "filled" and "letter" in st["filled"], st
+    assert window.pages["l2"].url.endswith("offer.html")  # never 'Valider'
+
+
+def test_a_sign_up_page_saying_deja_inscrit_connectez_vous_signs_in_with_the_account(tmp_path, window):
+    """Parrot (talentview, 26 Nov 2026): the apply page opens on 'Inscription', with 'Déjà inscrit ? Connectez-vous' under
+    it. The account exists (made by the user): its sign-in, never the sign-up form."""
+    from jobfinder.apply import account, set_account, site_of
+    url = _site(tmp_path)
+    (tmp_path / "offer.html").write_text('<html><body><h1>Technical Writer</h1><a href="signup2.html">Commencer à postuler</a>'
+                                         '</body></html>', encoding="utf-8")
+    (tmp_path / "signup2.html").write_text("""<html><body><h1>Inscription</h1><form action="code.html">
+<label for=fn>Prénom *</label><input id=fn><label for=ln>Nom *</label><input id=ln><label for=em>Email *</label>
+<input id=em type=email><label for=pw>Créez votre mot de passe *</label><input id=pw type=password>
+<button type=submit>Inscription</button></form><p>Déjà inscrit ? <button type=button onclick="location.href='login.html'">
+Connectez-vous</button></p></body></html>""", encoding="utf-8")
+    account(site_of(url), AP["email"], create=True, path=tmp_path / "accounts.json")
+    set_account(site_of(url), tmp_path / "accounts.json", state="created", password_from="made by the user on the website")
+    window.open("pa1", url, _job())
+    st = _wait(window, "pa1")
+    assert st["state"] == "filled" and any("signing in" in x for x in st["steps"]), st
+    assert not any("creating the account" in x for x in st["steps"])
+
+
+def test_a_password_the_user_gave_is_never_reset_behind_their_back(tmp_path, window):
+    """Amundi (26 Nov 2026): the password the user gave for an account made by hand was refused; the app then asked the
+    website for a new one by itself (an email in the user's mailbox). For a password the user gave: said, never reset."""
+    from jobfinder.apply import account, load_accounts, set_account, site_of
+    url = _pages(tmp_path, offer="""<html><body><h1>Connexion</h1><div class=error>Identifiant ou mot de passe incorrect</div>
+<form onsubmit="return false;"><label for=e>Identifiant (email)</label><input id=e><label for=p>Mot de passe</label>
+<input id=p type=password><input type=submit value="Se connecter"></form><a href="lost.html">Mot de passe perdu ?</a>
+</body></html>""", lost="<html><body><h1>Mot de passe perdu</h1><label for=e>Email</label><input id=e></body></html>")
+    account(site_of(url), AP["email"], create=True, path=tmp_path / "accounts.json")
+    set_account(site_of(url), tmp_path / "accounts.json", state="created", password_from="made by the user on the website")
+    window.open("up1", url, _job())
+    st = _wait(window, "up1")
+    assert st["state"] == "wrong_password" and "password you gave" in st["message"], st
+    assert not any("forgotten password" in x for x in st["steps"]) and window.pages["up1"].url.endswith("offer.html")
+    assert load_accounts(tmp_path / "accounts.json")[site_of(url)]["state"] == "wrong_password"
+
+
+
+def test_recaptcha_s_invisible_badge_is_no_captcha_to_solve(tmp_path, window):
+    """Parrot (26 Nov 2026), signed in: step 1 of its application ('Découvrez l'entreprise en images', 'Suivant') was read
+    as 'solve the captcha' because of reCAPTCHA's invisible badge in the corner. Only a widget on screen is one."""
+    badge = ('<div class="grecaptcha-badge" style="width:256px;height:60px;position:fixed;bottom:14px;right:0">'
+             '<iframe src="about:blank?k=x&size=invisible" width="256" height="60"></iframe></div>'
+             '<button class="g-recaptcha" data-sitekey="x" style="width:120px;height:40px">Envoyer</button>')
+    url = _pages(tmp_path, offer=f"""<html><body><h1>Ingénieur IA</h1><a href="form.html">Postuler</a>{badge}</body></html>""")
+    window.open("rb1", url, _job())
+    st = _wait(window, "rb1")
+    assert st["state"] == "filled", st  # never 'solve the captcha'
+
+
+def test_an_application_step_without_any_field_goes_on_to_the_questions(tmp_path, window):
+    """Parrot (26 Nov 2026), signed in: step 1 of 3 shows the company (a video, 'Suivant'), the questions come after. A
+    step without any field: its 'Suivant' pressed (never 'Postuler' / 'Envoyer'); a list's 'Suivant' link never."""
+    url = _pages(tmp_path, offer="""<html><body><h1>Technical Writer</h1><a href="step1.html">Commencer à postuler</a>
+<a href="offer.html?page=2">Suivant</a></body></html>""",
+                 step1="""<html><body><h1>Découvrez l'entreprise en images</h1><div style="width:500px;height:300px">vidéo</div>
+<button type=button onclick="location.href='form.html'">Suivant</button></body></html>""")
+    window.open("st1", url, _job())
+    st = _wait(window, "st1")
+    assert st["state"] == "filled" and any("a step without any field" in x for x in st["steps"]), st
+
+
+_CHOICE_JS = """<script>function pick(b){ b.parentNode.querySelectorAll('button svg').forEach(s => s.setAttribute('data-icon', 'circle'));
+b.querySelector('svg').setAttribute('data-icon', 'circle-dot'); window.answered = b.innerText; }</script>"""
+
+
+def _choice(text):
+    return (f'<button type=button onclick="pick(this)"><svg data-icon="circle" width="20" height="20"></svg>'
+            f'<span>{text}</span></button>')
+
+
+def test_questions_drawn_as_buttons_are_answered_and_the_steps_go_on(tmp_path, window):
+    """Parrot (talentview, 26 Nov 2026): one question a screen, its answers drawn as buttons with a circle icon (no radio
+    input); 'Suivant' refused until it is answered. Answered with the user's own answer, then the next step; a question
+    the app has no answer for is shown to the user, never guessed."""
+    q1 = f"""<html><body>{_CHOICE_JS}<h1>Questionnaire</h1><p>Q 1/2 : A partir de quand êtes vous disponible pour commencer cet
+emploi ? / When would you be available to start this job ? *</p><div>{_choice('Immédiatement / Immediately')}
+{_choice('de 1 à 3 mois / 1 to 3 months')}{_choice('plus de 4 mois / in more than 4 months')}</div>
+<button type=button onclick="if (window.answered) location.href='qs.html'; else document.title='REFUSED'">Suivant</button>
+<button type=button><svg data-icon="circle-question" width="20" height="20"></svg>Centre d'aide</button></body></html>"""
+    q2 = f"""<html><body>{_CHOICE_JS}<h1>Questionnaire</h1><p>Q 2/2 : Avez-vous déjà piloté un drone ? *</p><div>
+{_choice('Souvent')}{_choice('Parfois')}{_choice('Jamais')}</div>
+<button type=button onclick="if (window.answered) location.href='form.html'">Suivant</button></body></html>"""
+    qs = """<html><body><h1>Questionnaire</h1><p>Q 2/3 : Quelles sont vos prétentions salariales ? / What are your salary
+expectations ? *</p><div><input id=s placeholder="Rédigez votre réponse..." required></div>
+<p>(Entrez uniquement la valeur en chiffres, sans unité ou caractère spécial)</p><button type=button>Précédent</button>
+<button type=button onclick="if (/^[0-9]+$/.test(document.getElementById('s').value)) location.href='q2.html'">Suivant</button>
+</body></html>"""
+    url = _pages(tmp_path, offer='<html><body><h1>Technical Writer</h1><a href="q1.html">Commencer à postuler</a></body></html>',
+                 q1=q1, qs=qs, q2=q2)
+    job = _job()
+    job["values"].update(availability="Immédiatement", salary="38000")  # the user's answers in Settings
+    window.open("qb1", url, job)
+    st = _wait(window, "qb1")
+    assert any("answered" in x and "Immédiatement" in x for x in st["steps"]), st
+    assert any("step answered (salary)" in x for x in st["steps"]), st
+    assert st["state"] == "needs_user" and "piloté un drone" in st["message"], st  # never guessed
+    assert window.pages["qb1"].url.endswith("q2.html")
+
+
+def test_a_question_step_an_ai_reads_as_an_offer_page_is_answered_and_the_application_goes_on(tmp_path, window, monkeypatch):
+    """Parrot (26 Nov 2026), signed in: 'Q 1/3 : A partir de quand êtes vous disponible ?' read by a free model as an offer
+    page with no button to press: the app said 'the application did not open'. Without the reading it answers the question
+    and goes on; it does so now with it too."""
+    import json
+    from jobfinder import claude_forms as cf
+    q1 = f"""<html><body>{_CHOICE_JS}<h1>Questionnaire</h1><p>Q 1/3 : A partir de quand êtes vous disponible pour commencer cet
+emploi ? / When would you be available to start this job ? *</p><div>{_choice('Immédiatement / Immediately')}
+{_choice('de 1 à 3 mois / 1 to 3 months')}</div>
+<button type=button onclick="if (window.answered) location.href='qs.html'">Suivant</button></body></html>"""
+    # the next question asked as a field, read by the same model as an application form: answered by the steps' handling
+    qs = """<html><body><h1>Questionnaire</h1><p>Q 2/3 : Quelles sont vos prétentions salariales ? / What are your salary
+expectations ? *</p><div><input id=s placeholder="Rédigez votre réponse..." required></div>
+<p>(Entrez uniquement la valeur en chiffres, sans unité ou caractère spécial)</p><button type=button>Précédent</button>
+<button type=button onclick="if (/^[0-9]+$/.test(document.getElementById('s').value)) location.href='form.html'">Suivant</button>
+</body></html>"""
+    url = _pages(tmp_path, offer='<html><body><h1>Ingénieur drones</h1><a href="q1.html">Commencer à postuler</a></body></html>',
+                 q1=q1, qs=qs)
+
+    class Block:
+        type = "text"
+
+        def __init__(self, t):
+            self.text = t
+
+    class Client:
+        def __init__(self, api_key):
+            self.beta = self
+            self.messages = self
+
+        def create(self, **kw):
+            kind = "application_form" if "Rédigez" in kw["messages"][0]["content"] else "offer_page"
+            r = type("R", (), {})()
+            r.stop_reason, r.content = "end_turn", [Block(json.dumps({"page_kind": kind, "fields": [], "button": "",
+                                                                       "button_role": ""}))]
+            return r
+    monkeypatch.setattr(cf.anthropic, "Anthropic", Client)
+    job = _job(ai_key="sk-ant-test")
+    job["values"].update(availability="Immédiatement", salary="38000")
+    window.open("qa1", url, job)
+    st = _wait(window, "qa1")
+    assert any("page read by" in x and "offer_page" in x for x in st["steps"]), st  # the readings happened
+    assert any("page read by" in x and "application_form" in x for x in st["steps"]), st
+    assert any(x.startswith("answered 'Q 1/3") for x in st["steps"]), st
+    assert any("step answered (salary)" in x for x in st["steps"]) and st["state"] == "filled", (st["state"], st["steps"])
+
+
+def test_an_image_code_robot_check_is_said_before_any_ai_reading(tmp_path, window, monkeypatch):
+    """ARCEP (26 Nov 2026): 'Postuler à cette offre' opens a robot check ('What code is in the image?', one field, 'submit').
+    A free model read it as an application form; the app said 'no empty field the app knows'. The check is said first now,
+    without asking any model, and never passed by the app."""
+    from jobfinder import claude_forms as cf
+    url = _pages(tmp_path, offer='<html><body><h1>Data engineer</h1><a href="check.html">Postuler à cette offre</a></body></html>',
+                 check="""<html><head><title></title></head><body>This question is for testing whether you are a human visitor
+and to prevent automated spam submission.<br><img alt="" width="300" height="70"><br>What code is in the image? <input name=ans>
+<input type=submit value=submit><br>Your support ID is: 6852908806389978711 .</body></html>""")
+    asked = []
+    monkeypatch.setattr(cf, "plan_page", lambda *a, **k: asked.append(1) or (None, "test"))
+    window.open("rc1", url, _job(ai_key="sk-ant-test"))
+    st = _wait(window, "rc1")
+    assert st["state"] == "needs_user" and "robot check" in st["message"] and not asked, st
+
+
+def test_a_step_with_hidden_inputs_is_never_taken_for_a_step_without_field(tmp_path, window):
+    """A question whose radio inputs are hidden under drawings is still a question: its 'Suivant' is never pressed."""
+    url = _pages(tmp_path, offer="""<html><body><h1>Questionnaire</h1><p>Votre niveau en Rust ?</p>
+<label><input type=radio name=r style="opacity:0;position:absolute;width:1px;height:1px"><span>Débutant</span></label>
+<label><input type=radio name=r style="opacity:0;position:absolute;width:1px;height:1px"><span>Expert</span></label>
+<button type=button onclick="location.href='form.html'">Suivant</button></body></html>""")
+    window.open("hi1", url, _job())
+    st = _wait(window, "hi1")
+    assert window.pages["hi1"].url.endswith("offer.html") and not any("without any field" in x for x in st["steps"]), st

@@ -54,7 +54,32 @@ def test_each_offer_row_has_a_read_link_and_a_fill_link():
     src = (ROOT / "app.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
-    assert 'fill=f"/results?fill={j.uid}"' in fns["_rows"]
+    assert 'f"/results?fill={j.uid}"' in fns["_rows"]
     assert '"description", display_text="read"' in fns["page_results"] and '"apply", display_text="fill"' in fns["page_results"]
     assert 'st.query_params.get("fill")' in fns["page_results"] and "autostart=True" in fns["page_results"]
     assert "autofilled_" in fns["_apply_controls"] and "_start_fill(s, j, target)" in fns["_apply_controls"]
+
+
+def test_an_offer_the_window_found_closed_is_marked_in_the_results():
+    """26 Nov 2026: 'fill' on an offer that closed (its page says so, or its address leads to the home page) is said once,
+    kept on the offer: the Results table names it '(closed)', lists it last and gives it no 'fill' link any more."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert '"gone"' in fns["_apply_status"] and "_mark_closed(uid, msg)" in fns["_apply_status"]
+    assert '"closed": datetime.now()' in fns["_mark_closed"] and "**(j.extra or {})" in fns["_mark_closed"]
+    assert 'f"(closed) {j.title}"' in fns["_rows"] and "None if closed" in fns["_rows"]
+    assert '"closed", "match"' in fns["page_results"] and '"closed"])' in fns["page_results"]
+
+
+def test_the_app_s_browser_shows_the_app_at_the_address_in_use_and_firefox_is_told_where_the_application_opens():
+    """26 Nov 2026 (the user's request: the application in the same browser as the app): the app's browser opens the app
+    at the address the user's page has (a port other than 8501 too); a page shown in Firefox says how to have both in one
+    browser (`python -m jobfinder.launch`): the window can only drive Chromium."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert 'st.context.headers.get("Host")' in fns["_start_fill"] and "apply_form.APP_URL = " in fns["_start_fill"]
+    assert fns["_start_fill"].index("APP_URL") < fns["_start_fill"].index("WINDOW.open")
+    assert '"Chrome/" not in ua' in fns["_other_browser"]
+    assert "_other_browser()" in fns["_apply_controls"] and "python -m jobfinder.launch" in fns["_apply_controls"]

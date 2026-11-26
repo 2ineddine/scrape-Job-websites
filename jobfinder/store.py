@@ -44,6 +44,7 @@ class SiteMemory(Base):  # kept between sessions: what is normal for a website
     last_listed = Column(Integer, default=0)
     last_scan = Column(DateTime)
     last_preset = Column(String, default="")  # list sizes are compared only for the same date range
+    last_platform = Column(String, default="")  # how it was read last time ('workday' behind a company's own page)
 
 
 class SeenOffer(Base):  # kept between sessions: an offer cannot be younger than the day it was first seen
@@ -189,18 +190,18 @@ def init_db():
             conn.exec_driver_sql("ALTER TABLE ai_cache ADD COLUMN kind VARCHAR DEFAULT ''")
         have = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(site_memory)")}
         for name, kind in (("last_status", "VARCHAR DEFAULT ''"), ("last_listed", "INTEGER DEFAULT 0"), ("last_scan", "DATETIME"),
-                           ("last_preset", "VARCHAR DEFAULT ''")):
+                           ("last_preset", "VARCHAR DEFAULT ''"), ("last_platform", "VARCHAR DEFAULT ''")):
             if name not in have:
                 conn.exec_driver_sql(f"ALTER TABLE site_memory ADD COLUMN {name} {kind}")
 
 
 # --------------------------------------------------------------------------- API key file (local, chmod 600)
 ENV_KEYS = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
-            "groq": "GROQ_API_KEY", "gemini": "GEMINI_API_KEY", "gemini#2": "GEMINI_API_KEY_2", "gemini#3": "GEMINI_API_KEY_3", "gemini#4": "GEMINI_API_KEY_4", "groq#2": "GROQ_API_KEY_2", "groq#3": "GROQ_API_KEY_3", "groq#4": "GROQ_API_KEY_4", "openrouter#2": "OPENROUTER_API_KEY_2", "openrouter#3": "OPENROUTER_API_KEY_3",
-            "xai": "XAI_API_KEY", "cohere": "COHERE_API_KEY", "cohere#2": "COHERE_API_KEY_2", "cohere#3": "COHERE_API_KEY_3", "nvidia": "NVIDIA_API_KEY",  # '#2': a second key, its own quota
+            "groq": "GROQ_API_KEY", "gemini": "GEMINI_API_KEY", "gemini#2": "GEMINI_API_KEY_2", "gemini#3": "GEMINI_API_KEY_3", "gemini#4": "GEMINI_API_KEY_4", "gemini#5": "GEMINI_API_KEY_5", "groq#2": "GROQ_API_KEY_2", "groq#3": "GROQ_API_KEY_3", "groq#4": "GROQ_API_KEY_4", "groq#5": "GROQ_API_KEY_5", "openrouter#2": "OPENROUTER_API_KEY_2", "openrouter#3": "OPENROUTER_API_KEY_3", "openrouter#4": "OPENROUTER_API_KEY_4",
+            "xai": "XAI_API_KEY", "cohere": "COHERE_API_KEY", "cohere#2": "COHERE_API_KEY_2", "cohere#3": "COHERE_API_KEY_3", "cohere#4": "COHERE_API_KEY_4", "nvidia": "NVIDIA_API_KEY", "nvidia#2": "NVIDIA_API_KEY_2",
             "jobspipe": "JOBSPIPE_API_KEY",  # not AI: the JobsPipe job-data API (offers of many companies)
             # kept in the file but not used: SambaNova and Ollama Cloud need credits, GitHub Models closed in July 2026
-            "sambanova": "SAMBANOVA_API_KEY", "ollama_cloud": "OLLAMA_API_KEY", "github_models": "GITHUB_MODELS_API_KEY",
+            "sambanova": "SAMBANOVA_API_KEY", "ollama_cloud": "OLLAMA_API_KEY", "ollama_cloud#2": "OLLAMA_API_KEY_2", "github_models": "GITHUB_MODELS_API_KEY",
             "kaggle": "KAGGLE_API_TOKEN", "kaggle#2": "KAGGLE_API_TOKEN_2",  # Kaggle: datasets and notebooks, no AI chat API
             # not AI: your France Travail API access (francetravail.io), kept when an AI key is saved from Settings
             "francetravail_id": "FRANCE_TRAVAIL_CLIENT_ID", "francetravail_secret": "FRANCE_TRAVAIL_CLIENT_SECRET"}

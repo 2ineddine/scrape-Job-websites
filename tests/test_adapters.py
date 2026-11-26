@@ -136,6 +136,42 @@ def test_successfactors_table():
     assert pg[0].jobs[0]["date"] == datetime(2026, 10, 29)
 
 
+
+def test_successfactors_unify_sites_are_read_from_their_own_search():
+    """Worldline (26 Nov 2026): SAP SuccessFactors' newer career site has no job table, a script fills the list from
+    POST /services/recruiting/v1/jobs (10 a page); sorted by date, 'France' in its location search, '11/24/26' month first."""
+    page = '<html><script src="/platform/js/j2w/min/j2w.searchResultsUnify.min.js"></script><div id="searchResults"></div></html>'
+
+    def job(i, d, where="France-Lyon "):
+        return {"response": {"id": str(300000 + i), "unifiedStandardTitle": f"Data Scientist {i}", "unifiedUrlTitle": f"Data-Scientist-{i}",
+                             "unifiedStandardStart": d, "jobLocationShort": [where], "supportedLocales": ["en_US"],
+                             "jobContract": ["Permanent"]}}
+
+    def search(url):
+        body = json.loads(url.split("#", 1)[1])
+        assert body["sortBy"] == "date"
+        if body["location"] != "France":
+            return {"totalJobs": 193, "jobSearchResult": [job(99, "11/25/26", "Italy-Milan ")]}
+        return {"totalJobs": 12, "jobSearchResult": [job(i, "11/24/26") for i in range(10)] if body["pageNumber"] == 0
+                else [job(i, "10/5/26") for i in (10, 11)]}
+
+    f = FakeFetcher({"/search/": page, "/services/recruiting/v1/jobs": search, "/job/": "<html><main>Deep learning</main></html>"})
+    pg = list(crawl_successfactors(f, "https://jobs.example.com/", CFG(date_preset="All dates"), set(), ScanState()))
+    assert [len(p.jobs) for p in pg] == [10, 2] and pg[0].total == 2
+    j = pg[0].jobs[0]
+    assert j["url"] == "https://jobs.example.com/job/Data-Scientist-0/300000-en_US/" and j["title"] == "Data Scientist 0"
+    assert j["location"] == "France-Lyon" and j["date"] == datetime(2026, 11, 24) and pg[1].jobs[0]["date"] == datetime(2026, 10, 5)
+    assert any("location search 'France'" in n for n in f.notes)
+    # Greiner (26 Nov 2026): its results name no language; '/job/…/1378473255-en_US/' opens 'You can't view this job
+    # because it's not available at this time'. The website's own link: its brand's path, no language
+    g = {"response": {"id": "1378473255", "urlTitle": "Pittston%2C-PA-Director-of-Commercial-Operations-PA-18640",
+                      "unifiedStandardTitle": "Director of Commercial Operations", "brandUrl": "GPI", "jobLocationShort": ["Pittston, PA, US"]}}
+    f = FakeFetcher({"/search/": page, "/services/recruiting/v1/jobs": lambda u: {"totalJobs": 1, "jobSearchResult": [g]},
+                     "/job/": "<html><main>Commercial operations</main></html>"})
+    pg = list(crawl_successfactors(f, "https://jobs.greiner.com/search?locale=en_US", CFG(date_preset="All dates"), set(), ScanState()))
+    assert pg[0].jobs[0]["url"] == "https://jobs.greiner.com/GPI/job/Pittston%2C-PA-Director-of-Commercial-Operations-PA-18640/1378473255/"
+
+
 def test_icims_rows():
     html = """<div class="iCIMS_JobsTable"><div class="row">
       <div class="col-xs-6 header right">Date de publication il y a 6 jours (10/06/2026 10:17 AM)</div>

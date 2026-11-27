@@ -29,7 +29,8 @@ from jobfinder.scan import PROBLEM_ORDER, Progress, run_scan, site_problem
 from jobfinder.store import (ENV_KEYS, CoverLetter, CVDocument, Job, SessionLocal, Source, ensure_gitignore, file_coverage,
                              get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, load_new_sources, save_key,
                              scan_ended, scan_running_elsewhere, set_setting, wipe_session_data, recent_count,
-                             forget_recent_offers, restart_session, unfinished_scan)
+                             forget_recent_offers, restart_session, unfinished_scan, Application, APPLICATION_STATES,
+                             add_application, applied_offers, set_applied)
 from jobfinder.web import extract_urls, offer_link, pasted_urls
 
 ASSETS = Path(__file__).parent / "assets"
@@ -272,6 +273,37 @@ def step_cv(running, n):
                                               if ap.get("english_level", "") in lvl else 0, format_func=lvl.get)
             ap["current_position"] = st.text_input("Current or last position (job title)", ap.get("current_position", ""),
                                                    placeholder="Machine Learning Engineer", help="Empty: left to you")
+            st.markdown("**Questions forms ask again and again**")
+            st.caption("Each answer is filled wherever a form asks it ('What is your French level?', 'We are in the office 4 "
+                       "days a week: does this work for you?', 'Have you applied here before?'). 'Not said' leaves the "
+                       "question to you. Never: an arbitration agreement, or a question about using AI to apply.")
+            unsaid = "Not said (left to me)"
+            fr = {"": unsaid, "native": "Native", "C2": "Bilingual (C2)", "C1": "Fluent (C1)", "B2": "Professional (B2)"}
+            yn = {"": unsaid, "yes": "Yes", "no": "No"}
+            no_ = {"": unsaid, "no": "No"}
+            pick = lambda col, label, opts, key, help=None: col.selectbox(  # noqa: E731
+                label, list(opts), list(opts).index(ap.get(key, "")) if ap.get(key, "") in opts else 0, format_func=opts.get,
+                key=f"ap_{key}", help=help)
+            x, y, z = st.columns(3)
+            ap["french_level"] = pick(x, "French level", fr, "french_level")
+            ap["onsite"] = pick(y, "On-site / hybrid work in my city", {"": unsaid, "yes": "Yes, fine"}, "onsite",
+                                "An office in another city is always left to you")
+            ap["full_time"] = pick(z, "Looking for a full-time role", yn, "full_time")
+            x, y, z = st.columns(3)
+            ap["years_experience"] = x.text_input("Years of professional experience", ap.get("years_experience", ""),
+                                                  placeholder="1", help="Asked in general only; with one skill ('with C#'), "
+                                                  "left to you")
+            ap["current_employer"] = y.text_input("Current company", ap.get("current_employer", ""), help="Empty: left to you")
+            ap["eeo"] = pick(z, "Voluntary diversity questions", {"": unsaid, "decline": "I don't wish to answer"}, "eeo",
+                             "Gender identity, race, veteran or disability questions on US-style forms")
+            ap["ai_drafts"] = st.checkbox(
+                "Draft the open questions with AI from my CV ('What are you looking for in a role?'), for me to read and "
+                "correct", bool(ap.get("ai_drafts", True)), help="Only with the AI models allowed to receive your CV (step 2). "
+                "Never on a website asking for answers written without AI; a question your CV does not answer stays empty.")
+            x, y, z = st.columns(3)
+            ap["applied_before"] = pick(x, "Applied or interviewed there before", no_, "applied_before")
+            ap["public_official"] = pick(y, "Public official (or close family)", no_, "public_official")
+            ap["accommodation"] = pick(z, "Need adjustments for interviews", no_, "accommodation")
             st.markdown("**Accounts on the websites**")
             st.caption("When a website asks you to sign in, the app signs in with the account it created there, or creates "
                        "one: this email, and a strong password made for that website alone, kept only on this computer "
@@ -291,6 +323,33 @@ def step_cv(running, n):
                                             "state": ACCOUNT_STATES.get(v.get("state"), v.get("state")),
                                             "since": (v.get("created") or "")[:16].replace("T", " ")}
                                            for k, v in sorted(accounts.items())]), hide_index=True, width="stretch")
+            st.markdown("**Your answers remembered from websites**")
+            st.caption("When you answer in the window a question the app does not know ('What is your French level?', "
+                       "'Combien d'années d'expérience ?') and click Continue, your answer is kept on this computer only "
+                       "(data/answers.json) and filled the next time a website asks the same. Never a password, a consent, "
+                       "a code or a long text. Correct an answer, or untick the ones to forget, then save.")
+            remembered = apply_form.load_answers()
+            if remembered:
+                keys = list(remembered)
+                edited = st.data_editor(pd.DataFrame([{"keep": True, "question": remembered[k].get("question", k),
+                                                       "answer": ", ".join(remembered[k]["answer"]) if isinstance(
+                                                           remembered[k].get("answer"), list) else remembered[k].get("answer", ""),
+                                                       "website": remembered[k].get("site", ""), "when": remembered[k].get("when", "")}
+                                                      for k in keys]),
+                                        hide_index=True, width="stretch", key="answers_editor",
+                                        disabled=["question", "website", "when"])
+                if st.button("Save my answers", key="save_answers", icon=":material/save:"):
+                    kept = {}
+                    for k, row in zip(keys, edited.to_dict("records")):
+                        if row["keep"]:
+                            old = remembered[k]
+                            ans = row["answer"] if not isinstance(old.get("answer"), list) else \
+                                [x.strip() for x in str(row["answer"]).split(",") if x.strip()]
+                            kept[k] = {**old, "answer": ans}
+                    apply_form.save_answers(kept)
+                    st.toast(f"{len(kept)} answer(s) kept")
+            else:
+                st.caption("None yet.")
 
 
 COVERAGE = (("read", "read", "green"), ("partial", "partly read", "amber"), ("failed", "blocked or failed", "red"),
@@ -520,7 +579,7 @@ def online_for(since):
 
 def _rows():
     with SessionLocal() as s:
-        out = []
+        out, applied = [], applied_offers(s)  # the offers the user applied to (their own record, kept between sessions)
         for j in s.query(Job).filter(Job.status != "out_of_range").all():
             ti = (j.extra or {}).get("title_info") or {}
             closed = bool((j.extra or {}).get("closed"))  # its application window found the offer closed
@@ -535,7 +594,9 @@ def _rows():
                             topics=", ".join(r.get("research_topics") or ti.get("topics", [])),
                             relevance=j.relevance_score, match=j.match_score, link=web_link(offer_link(j.url, j.title, j.apply_url)),
                             # the app's own page for the offer, which opens and fills its application at once
-                            fill=None if closed else f"/results?fill={j.uid}", status=j.status, closed=closed))
+                            fill=None if closed else f"/results?fill={j.uid}",
+                            applied=bool(applied.get(j.uid) or applied.get((j.url or "").rstrip("/"))),
+                            status=j.status, closed=closed))
     return pd.DataFrame(out)
 
 
@@ -547,12 +608,13 @@ def page_results():
     if df.empty:
         st.html('<div class="jf-empty"><div class="jf-big">No offers yet</div>Follow the three steps on the Search page.</div>')
         return
-    views = {"Relevant": ["relevant"], "To check": ["review"], "Not analysed": ["candidate"], "Excluded": ["excluded"], "All": None}
-    label = lambda k: f"{k} ({len(df) if views[k] is None else int(df.status.isin(views[k]).sum())})"
+    views = {"Relevant": ["relevant"], "To check": ["review"], "Not analysed": ["candidate"], "Excluded": ["excluded"], "All": None,
+             "Applied": "applied"}
+    label = lambda k: f"{k} ({len(df) if views[k] is None else int(df.applied.sum()) if views[k] == 'applied' else int(df.status.isin(views[k]).sum())})"
     a, b = st.columns([3, 2])
     view = a.segmented_control("Show", list(views), default="Relevant", format_func=label, key="view") or "Relevant"
     q = b.text_input("Filter", placeholder="title, company, topic…")
-    v = df if views[view] is None else df[df.status.isin(views[view])]
+    v = df if views[view] is None else df[df.applied] if views[view] == "applied" else df[df.status.isin(views[view])]
     if q:
         v = v[(v.title + " " + v.company.fillna("") + " " + v.topics + " " + v.type).str.lower().str.contains(q.lower(), regex=False)]
     v = v.sort_values(["closed", "match", "relevance", "published"], ascending=[True, False, False, False], na_position="last")
@@ -574,7 +636,10 @@ def page_results():
                                       "fill": st.column_config.LinkColumn(
                                           "apply", display_text="fill", help="Opens the application in the app's window, "
                                           "signed in (or your account made), everything filled and your CV attached: you check "
-                                          "and submit")})
+                                          "and submit"),
+                                      "applied": st.column_config.CheckboxColumn(
+                                          "applied", help="You applied to it: tick 'I applied to this offer' on its card "
+                                          "(all your applications: the Applications page)")})
     st.download_button("Export CSV", v.drop(columns=["uid", "fill"]).to_csv(index=False), "offers.csv", icon=":material/download:")
     rows = sel.selection.rows if sel and sel.selection else []
     if rows:
@@ -587,6 +652,21 @@ def page_results():
             st.divider()
     else:
         st.caption("Select a row to open the offer, or use its 'fill' link.")
+
+
+def _applied_check(s, j, link):
+    """'I applied to this offer': ticked, the offer's title, company, place and link are kept in the user's applications
+    (the Applications page), even after a new session clears the offers."""
+    row = s.query(Application).filter(Application.job_uid == j.uid).first()
+    done = st.checkbox("I applied to this offer", value=row is not None, key=f"applied_{j.uid}",
+                       help="Kept in your applications (Applications page) with today's date; untick to remove it")
+    if done != (row is not None):
+        set_applied(s, j, done, link or "")
+        st.toast("Added to your applications" if done else "Removed from your applications", icon=":material/checklist:")
+        st.rerun()
+    if row is not None:
+        st.caption(f"Applied on {row.applied_on.replace(tzinfo=timezone.utc).astimezone():%d %b %Y} · status: {row.status} "
+                   "(Applications page)")
 
 
 def job_detail(uid, autostart=False):
@@ -609,6 +689,7 @@ def job_detail(uid, autostart=False):
             if web_link(j.apply_url) and j.apply_url not in (j.url, link) and "jboffer=" not in j.apply_url:
                 l2.link_button("Apply page", j.apply_url, icon=":material/send:", width="stretch")
             _apply_controls(s, j, link, autostart)
+            _applied_check(s, j, link)
             a, b = st.columns(2)
             seen = (j.extra or {}).get("first_seen")
             when = (f"{j.pub_date:%d %b %Y}" if j.pub_date else "not stated by the website" +
@@ -646,7 +727,14 @@ FIELD_NAMES = {"first_name": "first name", "last_name": "last name", "full_name"
                "linkedin": "LinkedIn", "website": "website", "civility": "civility", "nationality": "nationality",
                "degree": "degree", "school": "school", "grad_year": "graduation year", "field_of_study": "field of study",
                "work_authorization": "right to work", "sponsorship": "visa sponsorship", "how_heard": "how you heard",
-               "cover_letter": "cover letter", "cv": "CV (attached)"}
+               "cover_letter": "cover letter", "cv": "CV (attached)", "remembered": "your answers from other websites",
+               "salary": "salary expectation", "availability": "availability", "english": "English level",
+               "phone_type": "phone type", "relocation": "based in / relocation", "consent": "consent (you allowed it)",
+               "french": "French level", "eu_national": "EU national", "years_experience": "years of experience",
+               "full_time": "full-time role", "onsite": "on-site / hybrid work", "current_company": "current company",
+               "applied_before": "applied before", "public_official": "public official", "accommodation": "interview adjustments",
+               "eeo": "diversity questions (not answered)", "ai_draft": "answers drafted by AI (check them)",
+               "contract_type": "contract type"}
 
 
 def _apply_letter(s, j):
@@ -690,6 +778,25 @@ def _apply_cv(uid) -> str:
         return str(cv.path) if cv and Path(cv.path).exists() else ""
 
 
+def _ai_drafter(uid):
+    """The open questions of a form ('What are you looking for in a role?'), drafted from the offer's CV by the user's AI
+    models, only when the user lets the CV reach them (the consent of step 2) and keeps drafts on (Settings)."""
+    if not ap.get("ai_drafts", True):
+        return None
+    cfg, keys = {**run_config(c), "_timeout": 40, "_no_wait": True}, dict(KEYS)
+    with SessionLocal() as s:
+        j = s.query(Job).filter_by(uid=uid).first()
+        cvs = [x for x in s.query(CVDocument).filter_by(enabled=True).all() if x.status == "ok"]
+        cv = next((x for x in cvs if j is not None and x.name == j.best_cv), cvs[0] if cvs else None)
+        text = (cv.text or "") if cv else ""
+
+    def ask(prompt, schema, system):
+        llm.require_cv_consent(cfg)  # the CV text goes in the prompt: never to a provider the user did not allow
+        with SessionLocal() as s2:
+            return llm.call_json(prompt, schema, cfg, s2, keys, system=system)
+    return apply_form.claude_forms.drafter(ask, text) if text.strip() else None
+
+
 def _apply_letter_pdf(uid) -> str:
     """The offer's latest cover letter as a PDF (written and compiled on its card), for a form's letter file field."""
     with SessionLocal() as s:
@@ -708,7 +815,7 @@ def _apply_job(uid, code=""):
     values = {**apply_form.form_values(ap), "position": re.sub(r"\s+", " ", title).strip()[:120]}  # 'Poste recherché'
     return {"values": values, "letter": text, "email": ap["account_email"] or ap["email"],
             "allow_terms": bool(ap["accept_terms"]), "ai_key": KEYS.get("anthropic", ""), "ai_free": _free_page_reader(),
-            "cv_path": _apply_cv(uid), "letter_path": _apply_letter_pdf(uid), "code": code}
+            "cv_path": _apply_cv(uid), "letter_path": _apply_letter_pdf(uid), "code": code, "ai_draft": _ai_drafter(uid)}
 
 
 def _mark_closed(uid, why):
@@ -756,6 +863,18 @@ def _apply_status(uid):
                 apply_form.WINDOW.open_link(uid, link.strip(), _apply_job(uid))
             else:
                 st.warning("Paste the whole link, starting with https://")
+    if stt.get("state") == "by_email" and stt.get("mail"):  # the email ready in the user's mail program, files beside it
+        with SessionLocal() as s:
+            title = s.query(Job.title).filter(Job.uid == uid).scalar() or ""
+        mail = apply_form.email_draft(stt["mail"], title, st.session_state.get(f"apply_letter_{uid}", ("", ""))[0])
+        c1, c2, c3 = st.columns(3)
+        c1.link_button("Write the email", mail["url"], icon=":material/mail:", width="stretch",
+                       help=f"To {stt['mail']}, subject '{mail['subject']}', your letter as its text")
+        for col, path, label in ((c2, _apply_cv(uid), "CV to attach"), (c3, _apply_letter_pdf(uid), "Letter to attach")):
+            if path:
+                col.download_button(label, Path(path).read_bytes(), file_name=Path(path).name, key=f"att{label[:3]}{uid}",
+                                    icon=":material/attach_file:", width="stretch")
+        st.caption("Attach your CV (and the letter PDF) in your mail program, then send: the app never sends it.")
     acct = apply_form.load_accounts().get(stt.get("site", ""))
     if acct:
         st.caption(f"Account on {stt['site']}: {acct.get('email', '')} · "
@@ -1115,6 +1234,68 @@ def _model_bar(prov, model, slot, rec, now, gone):
         st.progress(1.0, text=f"{model} — available · {calls} call{'s' if calls != 1 else ''} today (no remaining count published)")
 
 
+def page_applications():
+    shell("Applications", "The offers you applied to, kept on this computer: their status, your notes, the date.",
+          "Applications", wide=True)
+    with SessionLocal() as s:
+        rows = s.query(Application).order_by(Application.applied_on.desc()).all()
+        local = lambda d: d.replace(tzinfo=timezone.utc).astimezone().date() if d else None  # noqa: E731
+        df = pd.DataFrame([{"id": a.id, "applied_on": local(a.applied_on), "title": a.title, "company": a.employer,
+                            "location": a.location, "status": a.status or "applied", "note": a.note or "",
+                            "link": web_link(a.url) or None, "remove": False} for a in rows],
+                          columns=["id", "applied_on", "title", "company", "location", "status", "note", "link", "remove"])
+        if not df.empty:
+            counts = df.status.value_counts()
+            cols = st.columns(len(APPLICATION_STATES) + 1)
+            cols[0].metric("Applications", len(df))
+            for col, k in zip(cols[1:], APPLICATION_STATES):
+                col.metric(k.capitalize(), int(counts.get(k, 0)))
+            edited = st.data_editor(
+                df, hide_index=True, width="stretch", key="applications", disabled=["link"],
+                column_order=["applied_on", "title", "company", "location", "status", "note", "link", "remove"],
+                column_config={"applied_on": st.column_config.DateColumn("applied on", format="DD MMM YYYY"),
+                               "title": st.column_config.TextColumn(width="large"),
+                               "status": st.column_config.SelectboxColumn(options=APPLICATION_STATES, required=True),
+                               "note": st.column_config.TextColumn(width="medium", help="An interview date, a contact…"),
+                               "link": st.column_config.LinkColumn("offer", display_text="open"),
+                               "remove": st.column_config.CheckboxColumn(help="Tick, then save: removed from the list")})
+            a, b, _ = st.columns([1, 1, 3])
+            if a.button("Save changes", type="primary", icon=":material/save:", width="stretch"):
+                for r in edited.itertuples():
+                    row = s.get(Application, int(r.id))
+                    if row is None:
+                        continue
+                    if r.remove:
+                        s.delete(row)
+                        continue
+                    row.title, row.employer, row.location = str(r.title or ""), str(r.company or ""), str(r.location or "")
+                    row.status, row.note = r.status or "applied", str(r.note or "")
+                    if r.applied_on is not None and not pd.isna(r.applied_on):
+                        row.applied_on = datetime.combine(pd.Timestamp(r.applied_on).date(), datetime.min.time())
+                s.commit()
+                st.toast("Applications saved", icon=":material/save:")
+                st.rerun()
+            b.download_button("Export CSV", df.drop(columns=["id", "remove"]).to_csv(index=False), "applications.csv",
+                              icon=":material/download:", width="stretch")
+        else:
+            st.html('<div class="jf-empty"><div class="jf-big">No application yet</div>Tick “I applied to this offer” on an '
+                    "offer's card (Results), or add one made elsewhere below.</div>")
+        with st.expander("Add an application made elsewhere (a job board, an email…)", expanded=df.empty):
+            with st.form("add_application", clear_on_submit=True):
+                x, y = st.columns(2)
+                title, company = x.text_input("Job title *"), y.text_input("Company")
+                x, y, z = st.columns([2, 1, 1])
+                url, place, when = x.text_input("Link to the offer"), y.text_input("Location"), z.date_input("Applied on")
+                note = st.text_input("Note")
+                if st.form_submit_button("Add it", icon=":material/add:"):
+                    if title.strip():
+                        add_application(s, title, company, url, place, datetime.combine(when, datetime.min.time()), note)
+                        st.toast("Added to your applications", icon=":material/checklist:")
+                        st.rerun()
+                    else:
+                        st.warning("Give the job title.")
+
+
 def page_quota():
     shell("AI quota", "What each API key has left: as the provider reports it, or as the app counts its calls.", "Settings")
     st.caption("Gemini quotas reset around 09:00 (midnight Pacific time); Groq frees requests gradually over the day; "
@@ -1161,6 +1342,7 @@ def page_quota():
 RESULTS = st.Page(page_results, title="Results", icon=":material/work:", url_path="results")
 brand()
 st.navigation([st.Page(page_search, title="Search", icon=":material/travel_explore:", default=True), RESULTS,
+               st.Page(page_applications, title="Applications", icon=":material/checklist:", url_path="applications"),
                st.Page(page_stats, title="Statistics", icon=":material/insights:", url_path="statistics"),
                st.Page(page_quota, title="AI quota", icon=":material/speed:", url_path="quota"),
                st.Page(page_settings, title="Settings", icon=":material/settings:", url_path="settings")], position="top").run()

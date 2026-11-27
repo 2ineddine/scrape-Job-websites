@@ -22,8 +22,8 @@ from .config import HW_KEYWORDS_URL, LOG, run_config, utcnow
 from .crawler import crawl_source, suggest_page
 from .dates import date_decision, range_start, refine_job_date, refine_raw_date
 from .store import (RECENT_HOURS, Job, MarketOffer, SeenOffer, SessionLocal, SiteMemory, Source, cv_key, keep_recent_offers,
-                    lock_scan, profile_key, restore_recent_offers, scan_ended, scan_record, scan_started, scan_todo,
-                    unlock_scan)
+                    get_setting, lock_scan, profile_key, restore_recent_offers, scan_ended, scan_record, scan_started,
+                    scan_todo, set_setting, unlock_scan)
 from .web import AccessError, Fetcher, html_to_text, norm, normalize_url
 
 
@@ -627,6 +627,15 @@ def scan_source(sid, cfg, fetcher, prog, t0):
             err += f"page moved: read at {st.moved} (update this website's address)"
         src.status, src.last_scan, src.pages_visited, src.jobs_found = status, utcnow(), pages, found
         src.last_error, src.platform, src.listed = err, st.platform, listed
+        if st.board or st.board_failed:  # the job platform found from the company's name: remembered for the next scans
+            with _HINTS_LOCK:
+                hints = dict(get_setting(s, "reader_hints", {}))
+                key = normalize_url(src.url)
+                if st.board:  # it gave offers (remembered, or found again after the remembered one failed)
+                    hints[key] = [st.board[0], list(st.board[1]) if isinstance(st.board[1], tuple) else st.board[1]]
+                else:  # the remembered one gave nothing, and no other was found: forgotten
+                    hints.pop(key, None)
+                set_setting(s, "reader_hints", hints)
         src.outcome, note = read_outcome(s, src.url, status, found, listed, st)
         if note:
             src.last_error = f"{err}; {note}" if err else note
@@ -634,6 +643,7 @@ def scan_source(sid, cfg, fetcher, prog, t0):
         prog.say(f"END {label}: {status} {err}")
 
 
+_HINTS_LOCK = threading.Lock()  # the websites are read in parallel: one update of the remembered job platforms at a time
 MERGE_EVERY = 120  # seconds: the duplicates are merged this often while websites are read, then once all are read
 
 
@@ -662,6 +672,10 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
     other websites gave that the AI has not analysed yet are analysed first."""
     cfg = {**run_config(cfg), "_profile": profile}  # the crawler uses the profile to open relevant / doubtful jobs first
     cfg["_gate"] = make_gate(cfg)  # date_decision for the chosen range: True inside | False outside | None unknown
+    with SessionLocal() as s:  # the job platforms found from the companies' names at earlier scans: read first
+        cfg["_reader_hints"] = dict(get_setting(s, "reader_hints", {}))
+        # each website's usual number of offers: a list giving far fewer was not read whole (the crawler's AI page reader)
+        cfg["_usual"] = {normalize_url(m.url): m.usual for m in s.query(SiteMemory).filter(SiteMemory.usual > 0)}
     prog.reset()
     prog.cancel.clear()
     lock_scan()

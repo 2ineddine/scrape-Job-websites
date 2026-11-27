@@ -82,6 +82,10 @@ class ScanState:
     moved: str = ""  # the page is gone and the website's home page links its career page: this address is read instead
     order: list = field(default_factory=list)  # the dates of the website's offers in list order (see date_order)
     no_openings: str = ""  # the website's own words for its empty list ('We have no job openings at the moment!')
+    # the job platform found from the company's name that gave its offers (Sia Partners, Valtech, Quobly: their own page
+    # shows none): remembered, read first at the next scans; board_failed: the remembered one gave nothing (forgotten)
+    board: tuple | None = None
+    board_failed: bool = False
 
 
 def _raw(title, url, **kw):
@@ -1669,12 +1673,18 @@ _WP_SKIP = {"post", "page", "attachment", "nav_menu_item", "wp_block", "wp_templ
 _WP_JOBTYPE = re.compile(r"job|offre|offer|emploi|vacanc|poste|position|career|carri|recrut|annonce|opening", re.I)
 
 
+_WP_TYPES: dict = {}  # root -> (when, types): one answer per website for a few hours (the Station F pages: ~30, one site)
+
+
 def wordpress_types(f, root):
-    """Job post types exposed by a WordPress site's REST API -> [rest_base]."""
-    try:
-        types = f.get(root + "wp/v2/types").json()
-    except Exception:
-        return []
+    """Job post types exposed by a WordPress site's REST API -> [rest_base]. A failed request is never kept."""
+    when, types = _WP_TYPES.get(root, (0, None))
+    if types is None or time.time() - when > 6 * 3600:
+        try:
+            types = f.get(root + "wp/v2/types").json()
+        except Exception:
+            return []
+        _WP_TYPES[root] = (time.time(), types)
     out = []
     for slug, t in (types.items() if isinstance(types, dict) else []):
         rb = (t or {}).get("rest_base")
@@ -1683,13 +1693,24 @@ def wordpress_types(f, root):
     return out
 
 
+_WP_PLACE = re.compile(r"(?:job[_-]?|offre[_-]?)?(?:locations?|lieux?|villes?|city|cities|localisations?|localites?|"
+                       r"regions?|sites?)-([a-z0-9-]{2,80})$")
+
+
+def _wp_place(it) -> str:
+    """The place a WordPress offer names in its terms: 'location-toulouse-aerospace-b612' in its classes (U-Space, 27 Nov
+    2026: no text, the place only there) -> 'Toulouse Aerospace B612'. Several places: joined."""
+    places = [m[1] for c in it.get("class_list") or [] if isinstance(c, str) for m in [_WP_PLACE.match(c)] if m]
+    return ", ".join(p.replace("-", " ").title() for p in places[:3])
+
+
 def crawl_wordpress(f, arg, cfg, known, st):
     root, bases = arg
     budget = _Budget(cfg, st)
     for rb in bases:
         for page in range(1, cfg["max_pages"] + 1):
             r = f.get(f"{root}wp/v2/{rb}?per_page=50&page={page}&orderby=date&order=desc"
-                      "&_fields=id,date,date_gmt,link,title,content,excerpt")
+                      "&_fields=id,date,date_gmt,link,title,content,excerpt,class_list")
             items, jobs = r.json(), []
             if not isinstance(items, list):
                 break
@@ -1701,7 +1722,7 @@ def crawl_wordpress(f, arg, cfg, known, st):
                                     ((it.get("excerpt") or {}).get("rendered") or ""))
                 dt = it.get("date_gmt") and it["date_gmt"] + "Z"
                 raw = _raw(html_to_text((it.get("title") or {}).get("rendered", "")), link, description=desc[:15000],
-                           location=location_from_text(desc), platform_id=str(it.get("id", "")), conf=0.8,
+                           location=location_from_text(desc) or _wp_place(it), platform_id=str(it.get("id", "")), conf=0.8,
                            provenance="wordpress-api", **_date(dt or it.get("date"), "wordpress publication date", 0.85))
                 raw = refine_raw_date(raw)
                 if len(desc) < 400 or not raw["location"] or len(raw["title"]) < 3:
@@ -1712,7 +1733,10 @@ def crawl_wordpress(f, arg, cfg, known, st):
             if page >= pages or not items:
                 break
             if jobs and jobs[-1].get("date") and raw_verdict(cfg, jobs[-1]) is False:
-                break  # orderby=date&order=desc: older offers only from here on (next post type, if any)
+                # orderby=date&order=desc: older offers only from here on (next post type, if any). Said, so that a list
+                # read up to the range is never taken for a website that shrank (Medianesysteme, 170 offers: 50 read)
+                st.stopped_by_date = True
+                break
 
 
 # --------------------------------------------------------------------------- platform detection
@@ -1974,9 +1998,25 @@ _FEED_TITLE = re.compile(r"job|offre|emploi|career|carri|recrut|poste|vacanc|ope
 _SF_MARK = re.compile(r"jobs2web|/platform/(?:js|css)/j2w/|rmkcdn\.successfactors\.com")
 
 
+_JS_NAME = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([\"'`])([\w.-]{2,60})\2")
+
+
+def js_joined(html: str) -> str:
+    """A board's address that the page's script builds from a variable, written out whole: 'boards-api.greenhouse.io/v1/
+    boards/" + ghSlug + "/departments/"' with 'const ghSlug = "bioptimus8"' (Bioptimus, 27 Nov 2026: the board's name in no
+    address of the page, its offers loaded by that script). Also the template form '/boards/${ghSlug}/jobs'."""
+    names = {m[1]: m[3] for m in _JS_NAME.finditer(html)}
+    if not names:
+        return html
+    join = lambda m: m[1] + names[m[2]] if m[2] in names else m[0]
+    html = re.sub(r"(/)[\"'`]\s*\+\s*([A-Za-z_$][\w$]*)", join, html)
+    return re.sub(r"(/)\$\{\s*([A-Za-z_$][\w$]*)\s*\}", join, html)
+
+
 def detect_from_page(f, url, html):
     """The platform behind a company's own career page: its links, embeds, feeds and markers."""
     soup = BeautifulSoup(html, PARSER)
+    html = js_joined(html)  # (after the soup: only the patterns below read the joined addresses)
     low = html.lower()
     for name, arg in (("jibe", _jibe_arg(url, html)), ("phenom", _phenom_arg(url, html))):
         if arg:  # before iCIMS / Workday: these sites link their apply forms there
@@ -2025,6 +2065,14 @@ def detect_from_page(f, url, html):
     if api and api.get("href") and syntactic_ok(urljoin(url, api["href"])):
         root = urljoin(url, api["href"])
         root = root if root.endswith("/") else root + "/"
+        bases = wordpress_types(f, root)
+        if bases:
+            return "wordpress", (root, bases)
+    elif re.search(r"/wp-content/|/wp-includes/", low):
+        # a WordPress site hiding its data's address (U-Space, 27 Nov 2026: no <link rel="https://api.w.org/">, its offers a
+        # 'job-offer' type with their publication dates at /wp-json/, read as a plain page without any date): the
+        # standard address, asked once
+        root = _origin(url) + "/wp-json/"
         bases = wordpress_types(f, root)
         if bases:
             return "wordpress", (root, bases)

@@ -83,3 +83,17 @@ def test_the_app_s_browser_shows_the_app_at_the_address_in_use_and_firefox_is_to
     assert fns["_start_fill"].index("APP_URL") < fns["_start_fill"].index("WINDOW.open")
     assert '"Chrome/" not in ua' in fns["_other_browser"]
     assert "_other_browser()" in fns["_apply_controls"] and "python -m jobfinder.launch" in fns["_apply_controls"]
+
+
+def test_an_offer_can_be_ticked_as_applied_and_the_applications_have_their_page():
+    """The user's request (27 Nov 2026): 'I applied to this offer' on each offer's card, an 'applied' column and view in
+    the results, and an Applications page (status, note, date, add one made elsewhere, export)."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert "_applied_check(s, j, link)" in fns["job_detail"] and "set_applied(s, j, done" in fns["_applied_check"]
+    assert '"I applied to this offer"' in fns["_applied_check"]
+    assert "applied_offers(s)" in fns["_rows"] and '"Applied": "applied"' in fns["page_results"]
+    assert "CheckboxColumn(" in fns["page_results"] and "SelectboxColumn(options=APPLICATION_STATES" in fns["page_applications"]
+    assert "add_application(s, title" in fns["page_applications"] and '"applications.csv"' in fns["page_applications"]
+    assert 'st.Page(page_applications, title="Applications"' in src

@@ -13,3 +13,5 @@ def _no_gone_models(monkeypatch):
     monkeypatch.setattr(adapters, "save_jobspipe_credits", lambda meta: None)
     from jobfinder import web
     monkeypatch.setattr(web, "_REFUSED", {})  # Workday's refusals of one test never count in the next
+    # the computer counts as online (a test never opens a connection to check it, nor waits for one)
+    monkeypatch.setattr(web, "online", lambda fresh=30: True)

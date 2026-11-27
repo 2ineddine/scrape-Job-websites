@@ -156,6 +156,56 @@ class AICache(Base):
     kind = Column(String, default="")  # the answer's schema: 'PageOffers' (a lab page read by the AI) is kept between sessions
 
 
+class Application(Base):  # kept between sessions, never wiped: the offers the user applied to (their own record)
+    # (not 'applications': an empty table of an older version of the app has that name, with other columns)
+    __tablename__ = "applied_offers"
+    id = Column(Integer, primary_key=True)
+    job_uid = Column(String, index=True, default="")  # the offer in the app; '' for one the user added by hand
+    title = Column(String, default="")
+    employer = Column(String, default="")
+    location = Column(String, default="")
+    url = Column(String, default="")
+    applied_on = Column(DateTime, default=utcnow)
+    status = Column(String, default="applied")  # one of APPLICATION_STATES
+    note = Column(Text, default="")
+
+
+APPLICATION_STATES = ["applied", "interview", "offer", "rejected", "withdrawn"]
+
+
+def applied_offers(s) -> dict:
+    """{job uid or offer address: the day applied} of the user's applications, to mark their offers in the results (an
+    offer read again by a later scan keeps its address)."""
+    out = {}
+    for a in s.query(Application).all():
+        for k in (a.job_uid, (a.url or "").rstrip("/")):
+            if k:
+                out.setdefault(k, a.applied_on)
+    return out
+
+
+def set_applied(s, job, applied: bool, link: str = "") -> None:
+    """The user ticked (or unticked) 'I applied to this offer': its title, company, place and link kept in their
+    applications, whatever happens to the offer afterwards (a new session clears the offers, never this)."""
+    row = s.query(Application).filter(Application.job_uid == job.uid).first()
+    if applied and row is None:
+        s.add(Application(job_uid=job.uid, title=job.title or "", employer=job.employer or "",
+                          location=job.location_original or "", url=link or job.url or ""))
+    elif not applied and row is not None:
+        s.delete(row)
+    s.commit()
+
+
+def add_application(s, title: str, employer: str = "", url: str = "", location: str = "", applied_on=None,
+                    note: str = "") -> Application:
+    """An application the user made elsewhere (a job board, an email), added by hand."""
+    a = Application(title=title.strip(), employer=employer.strip(), url=url.strip(), location=location.strip(), note=note,
+                    applied_on=applied_on or utcnow())
+    s.add(a)
+    s.commit()
+    return a
+
+
 class RecentOffer(Base):  # kept between sessions for 24 hours: an offer read by a scan, with its AI analysis
     __tablename__ = "recent_offers"
     uid = Column(String, primary_key=True)

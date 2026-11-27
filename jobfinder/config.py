@@ -154,6 +154,17 @@ APPLICANT_DEFAULT = {"name": "", "address": "", "email": "", "phone": "", "linke
                      "availability": "",  # 'immediately' | '1 month' | '3 months'
                      "english_level": "",  # 'B2' | 'C1' | 'C2'
                      "current_position": "",  # current or last job title ('Poste actuel')
+                     # answers to the questions forms ask again and again (27 Nov 2026); '' leaves each one to the user
+                     "french_level": "",  # 'native' | 'C2' | 'C1' | 'B2'
+                     "years_experience": "",  # professional experience, in years ('1')
+                     "full_time": "",  # 'yes' | 'no': looking for a full-time role
+                     "onsite": "",  # 'yes': on-site and hybrid work in the user's city are fine
+                     "current_employer": "",  # current company ('' when none)
+                     "applied_before": "",  # 'no': never applied or interviewed at the companies asking
+                     "public_official": "",  # 'no': neither the user nor close family a public official
+                     "accommodation": "",  # 'no': no adjustment needed for the interviews
+                     "eeo": "",  # 'decline': 'I don't wish to answer' to voluntary diversity questions
+                     "ai_drafts": True,  # open questions drafted by AI from the CV (only with the CV consent), for the user to check
 
                      # accounts the app creates on the websites (a password per website, in data/accounts.json)
                      "account_email": "",  # '' = the email above

@@ -36,6 +36,43 @@ class FieldRole(BaseModel):
     role: str
 
 
+class Draft(BaseModel):
+    n: int
+    text: str = ""
+
+
+class Drafts(BaseModel):  # the open questions of a form, drafted from the CV and the letter (the user checks them)
+    answers: list[Draft] = []
+
+
+DRAFT_SYSTEM = ("You draft answers to the open questions of a job application form for the candidate, who reads and corrects "
+                "them before sending anything. Write in the language of each question, in the first person, plain and "
+                "specific, 2 to 4 sentences, at most 600 characters. Use ONLY facts from the CV and the cover letter given: "
+                "never invent an employer, a project, a number, a date, a skill, a tool or a preference. When the CV and the "
+                "letter do not answer a question (a personal preference or favourite thing, a referral, a salary, a yes / no "
+                "fact about the candidate's situation, anything about them not written there), give an empty text for it.")
+
+
+def draft_prompt(questions: list[str], cv_text: str, title: str, letter: str) -> str:
+    qs = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(questions))
+    return (f"Job offer: {title or '(title not given)'}\n\nCandidate's CV:\n{(cv_text or '')[:6000]}\n\n"
+            f"Candidate's cover letter for this offer:\n{(letter or '')[:2500]}\n\nOpen questions of the form:\n{qs}\n\n"
+            'Answer with ONE JSON object: {"answers": [{"n": the question number, "text": the answer, or "" when the CV '
+            'and the letter do not say it}]}.')
+
+
+def drafter(ask, cv_text: str):
+    """ask(prompt, schema, system) -> Drafts: the app's AI call (its models, its consent for the CV). -> draft(questions,
+    ctx) -> [answer or '' for each question]."""
+    def draft(questions: list[str], ctx: dict) -> list[str]:
+        if not questions or not (cv_text or "").strip():
+            return [""] * len(questions)
+        res = ask(draft_prompt(questions, cv_text, ctx.get("title", ""), ctx.get("letter", "")), Drafts, DRAFT_SYSTEM)
+        got = {a.n: (a.text or "").strip() for a in (res.answers if res else [])}
+        return [got.get(i + 1, "")[:1500] for i in range(len(questions))]
+    return draft
+
+
 class PagePlan(BaseModel):
     page_kind: str
     fields: list[FieldRole]
@@ -114,9 +151,12 @@ def _read(p) -> dict:
 
 
 def cached_plan(site: str, sig: str) -> PagePlan | None:
-    """The answer saved for this page: this computer's, else the one shipped with the app."""
+    """The answer saved for this page: this computer's, else the one shipped with the app. One that led nowhere is
+    forgotten (forget_plan): the page is read again."""
     for folder in (FORMS_DIR, SHIPPED_DIR):
         hit = _read(_site_file(site, folder)).get(sig)
+        if isinstance(hit, dict) and hit.get("forgotten"):
+            return None
         try:
             if hit:
                 return PagePlan.model_validate(hit["plan"])
@@ -133,6 +173,17 @@ def save_plan(site: str, sig: str, plan: PagePlan, url: str):
     except (OSError, ValueError):
         data = {}
     data[sig] = {"url": url, "plan": plan.model_dump()}
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def forget_plan(site: str, sig: str):
+    """A reading that led nowhere (the visit ended at 'no application form found'), never reused: the next visit reads
+    the page again. Crédit Mutuel and Carrefour, 27 Nov 2026: one free model's reading ('offer page' for the application
+    form; 'other' for an offer with its 'Postuler') saved on a first offer, then trusted for every next offer of the website."""
+    FORMS_DIR.mkdir(parents=True, exist_ok=True)
+    p = _site_file(site)
+    data = _read(p)
+    data[sig] = {"forgotten": True}  # (also over the answer shipped with the app)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

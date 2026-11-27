@@ -283,6 +283,44 @@ def _busy(host, retry_after, attempt) -> float:
 # their page; a website's second try at the end of the scan has its own fresh session.
 _DEAD_FOR, _HOST_STRIKES = 600, 3
 
+# the computer's own connection (27 Nov 2026: the user's mobile hotspot dropped for minutes during a test, and every page
+# asked then failed): when it is down, nothing is a website's fault - the scan waits for it, then asks again
+_ONLINE = {"t": 0.0, "ok": True}
+_ONLINE_LOCK = threading.Lock()
+_OFFLINE_POLL, _OFFLINE_LIMIT = 15, 900
+
+
+def online(fresh: float = 30) -> bool:
+    """A connection to a public DNS server opens (nothing is sent): the computer is on the internet. Kept `fresh` s."""
+    with _ONLINE_LOCK:
+        if time.time() - _ONLINE["t"] < fresh:
+            return _ONLINE["ok"]
+    ok = False
+    for ip in ("1.1.1.1", "8.8.8.8", "9.9.9.9"):
+        try:
+            with socket.create_connection((ip, 53), timeout=3):
+                ok = True
+                break
+        except OSError:
+            continue
+    with _ONLINE_LOCK:
+        _ONLINE.update(t=time.time(), ok=ok)
+    return ok
+
+
+def wait_online(note=lambda m: None, limit: float = _OFFLINE_LIMIT) -> bool:
+    """The connection down: waited for, `limit` s at most, said. -> True when it is back."""
+    if online(fresh=0):
+        return True
+    note(f"the computer's internet connection is down: waiting for it (up to {limit / 60:.0f} minutes)")
+    end = time.time() + limit
+    while time.time() < end:
+        time.sleep(_OFFLINE_POLL)
+        if online(fresh=0):
+            note("the internet connection is back: going on")
+            return True
+    return False
+
 
 class Fetcher:
     def __init__(self, cfg, note=None):
@@ -354,7 +392,7 @@ class Fetcher:
     def post_json(self, url, payload) -> requests.Response:
         return self.request("POST", url, json=payload, headers={"Accept": "application/json"})
 
-    def request(self, method, url, _robots=False, **kw) -> requests.Response:
+    def request(self, method, url, _robots=False, _offline=0, **kw) -> requests.Response:
         if not _robots and not self.robots_ok(url):
             raise RobotsRefused("access_restricted: disallowed by robots.txt")
         gone = self._gone(method, url)
@@ -424,6 +462,8 @@ class Fetcher:
                     raise self._unreachable(method, url, "source_unreachable: the secure connection failed (network)") from e
                 time.sleep(min(2 ** attempt * 2, 20))
             except (requests.Timeout, requests.ConnectionError) as e:
+                if _offline < 3 and not online() and wait_online(self.note):  # the computer's connection, not the website
+                    return self.request(method, url, _robots=_robots, _offline=_offline + 1, **kw)
                 if attempt >= self.cfg["retries"]:
                     why = str(e) if "could not be resolved" in str(e) else type(e).__name__
                     raise self._unreachable(method, url, f"source_unreachable: {why}") from e

@@ -430,3 +430,129 @@ def test_a_moved_career_page_on_a_careers_sub_site_and_a_job_board_page_are_foun
         "https://www.hellowork.com/fr-fr/entreprises/synchrone-100336.html"
     two = F({"https://x.fr/": '<a href="https://a.welcomekit.co">A</a><a href="https://b.welcomekit.co">B</a>'})
     assert company_board_page(two, "https://x.fr/") == ""  # two companies: not this one's own page
+
+
+def test_the_computer_s_own_connection_down_is_waited_for_never_a_website_s_fault(monkeypatch):
+    """27 Nov 2026: the user's mobile hotspot dropped for minutes during a test; every page asked then failed, and in a
+    scan each server would have been left alone for 10 minutes. The scan now waits for the connection, then asks again."""
+    import requests
+    from jobfinder import web
+    from jobfinder.config import CONFIG_DEFAULT, run_config
+    state, calls, notes, checks = {"up": False}, [], [], []
+
+    class R:
+        status_code, headers, text, encoding = 200, {"content-type": "text/html; charset=utf-8"}, "<p>ok</p>", "utf-8"
+
+    def answer(method, url, **k):
+        calls.append(url)
+        if not state["up"]:
+            raise requests.ConnectionError("Failed to establish a new connection: Network is unreachable")
+        return R()
+
+    def online(fresh=30):
+        checks.append(fresh)
+        if len(checks) >= 3:  # back after a while
+            state["up"] = True
+        return state["up"]
+    f = web.Fetcher({**run_config(CONFIG_DEFAULT), "retries": 1, "timeout": 1, "respect_robots": False}, notes.append)
+    monkeypatch.setattr(f, "_wait", lambda h, asked=0.0: None)
+    monkeypatch.setattr(f, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
+    monkeypatch.setattr("jobfinder.web.check_url", lambda u: (True, ""))
+    monkeypatch.setattr("jobfinder.web.time.sleep", lambda s: None)
+    monkeypatch.setattr(web, "online", online)
+    monkeypatch.setattr(f.s, "request", answer)
+    assert f.get("https://lab.example/job/1").status_code == 200  # answered once the connection is back
+    assert any("internet connection is down" in n for n in notes) and any("is back" in n for n in notes), notes
+    assert not f.dead and not f.down and not f.strikes  # nothing counted against the website
+    # online all along: a website that does not answer is the website's (as before)
+    state["up"], checks[:] = False, []
+    monkeypatch.setattr(web, "online", lambda fresh=30: True)
+    try:
+        f.get("https://lab.example/job/2")
+    except ConnectionError as e:
+        assert "source_unreachable" in str(e)
+    else:
+        raise AssertionError("no error")
+
+
+def test_a_working_list_with_an_empty_heading_is_not_dead_and_an_offer_is_never_its_new_address():
+    """Zama's Welcome Kit page (26 Nov 2026): an empty <h1>, one offer. It was read as a dead page, and the 'new career
+    page' chosen was its own offer '/jobs/it-administrator_paris' ('update this website's address')."""
+    from bs4 import BeautifulSoup
+    from jobfinder.crawler import _error_page, suggest_page
+    zama = ('<html><head><title>Zama is hiring! Find job and internship opportunities</title></head><body><h1></h1><h2>Zama</h2>'
+            '<a href="/jobs/it-administrator_paris"><h3>IT Administrator</h3></a>'
+            '<a href="/jobs/candidatures-spontanees">Candidature spontanée</a></body></html>')
+    assert not _error_page(BeautifulSoup(zama, "html.parser"))
+    assert _error_page(BeautifulSoup("<html><h1></h1><h1>Page introuvable</h1></html>", "html.parser"))
+
+    class F:
+        def get(self, u):
+            return type("R", (), {"text": zama if u.rstrip("/") == "https://zama.welcomekit.co" else
+                                  "<html><h1>IT Administrator</h1><p>Missions</p></html>"})()
+
+        def robots_ok(self, u):
+            return True
+    assert suggest_page(F(), "https://zama.welcomekit.co/old-careers") == ""
+    # a list under a list address still is one ('/careers/jobs', 'Open positions')
+    lists = ('<a href="/careers/jobs">Nos offres</a>')
+
+    class G(F):
+        def get(self, u):
+            return type("R", (), {"text": lists if u.rstrip("/") == "https://x.fr" else "<html><h1>Jobs</h1></html>"})()
+    assert suggest_page(G(), "https://x.fr/old") == "https://x.fr/careers/jobs"
+
+
+def test_the_career_page_is_found_on_a_home_page_that_moved_and_the_link_naming_the_offers_comes_first():
+    """27 Nov 2026, ESN career pages: Astek's home 'astekgroup.fr' redirects to 'astek.net', its career link there (refused
+    as another website); Margo's menu shows 'Carrières internationales' before 'Nos offres' (the first was taken);
+    Ekimetrics links 'Rejoindre Ekimetrics' (not a known wording). A newsletter is never a career page."""
+    from jobfinder.crawler import suggest_page
+
+    class F:
+        def __init__(self, pages, moved=None):
+            self.pages, self.moved = pages, moved or {}
+
+        def get(self, u):
+            final = self.moved.get(u, u)
+            return type("R", (), {"text": self.pages.get(final, "<html><h1>Page</h1><p>text</p></html>"), "url": final})()
+
+        def robots_ok(self, u):
+            return True
+    astek = F({"https://astek.net/": '<a href="https://astek.net/career/">Career</a>'}, {"https://astekgroup.fr/": "https://astek.net/"})
+    assert suggest_page(astek, "https://astekgroup.fr/carrieres") == "https://astek.net/career"
+    margo = F({"https://www.margo.com/": '<a href="/international/">Carrières internationales</a><a href="/nous-rejoindre/">Nos '
+                                         'offres</a>'})
+    assert suggest_page(margo, "https://www.margo.com/old") == "https://www.margo.com/nous-rejoindre"
+    eki = F({"https://www.ekimetrics.com/": '<a href="/fr/newsletter">Join our newsletter</a>'
+                                           '<a href="/fr/join-ekimetrics">Rejoindre Ekimetrics</a>'})
+    assert suggest_page(eki, "https://www.ekimetrics.com/old") == "https://www.ekimetrics.com/fr/join-ekimetrics"
+
+
+def test_no_module_of_the_app_defines_the_same_name_twice():
+    """27 Nov 2026: a new pattern named _OFFER_WORDS (the words of a link to the offers) replaced the crawler's own
+    _OFFER_WORDS (the words of a job page) further down the same file; job pages were no longer recognised as offers.
+    A name assigned twice at the top of a module is a mistake, unless the second assignment builds on the first."""
+    import ast
+    import glob
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..", "jobfinder")
+    twice = []
+    for path in sorted(glob.glob(os.path.join(root, "*.py"))):
+        seen = set()
+        for node in ast.parse(open(path, encoding="utf-8").read()).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names, value = [node.name], None
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [n.id for t in targets for n in ([t] if isinstance(t, ast.Name) else getattr(t, "elts", []))
+                         if isinstance(n, ast.Name)]
+                value = node.value
+            else:
+                continue
+            used = {n.id for n in ast.walk(value) if isinstance(n, ast.Name)} if value is not None else set()
+            for name in names:
+                if name in seen and name not in used:  # '_RULES = [... for k, rx in _RULES]' builds on the first: allowed
+                    twice.append(f"{os.path.basename(path)}: {name}")
+                seen.add(name)
+    assert not twice, twice

@@ -532,3 +532,61 @@ def test_job_page_browser_is_started_afresh_after_its_page_quota(monkeypatch):
     assert log == ["launch", "close", "stop", "launch", "close", "stop", "launch"]  # pages 1-3, 4-6, then 7
     r.close()
     assert log[-2:] == ["close", "stop"]
+
+
+def test_the_scan_keeps_the_job_platform_found_from_the_company_name_for_the_next_scans(db, monkeypatch):
+    """27 Nov 2026: a website whose offers were found on a job platform guessed from its name (st.board): the platform is
+    kept in the settings ('reader_hints') for the next scans; forgotten when the remembered one gave nothing."""
+    from jobfinder.adapters import Page, _raw, make_gate
+    from jobfinder.web import normalize_url
+    with db() as s:
+        src = store.Source(url="https://www.valtech.com/career/jobs", label="Valtech")
+        s.add(src)
+        s.commit()
+        sid = src.id
+    outcome = {"board": ("lever", "valtech"), "failed": False}
+
+    def fake_crawl(f, url, cfg, known, st):
+        st.board, st.board_failed = outcome["board"], outcome["failed"]
+        yield Page("lever", url, [_raw("Data Scientist", f"{url}/1", description=TEXT, location="Paris")], ordered=False)
+    monkeypatch.setattr(scan, "crawl_source", fake_crawl)
+    cfg = run_config({**CONFIG_DEFAULT, "date_preset": "Last 7 days"})
+    cfg["_gate"] = make_gate(cfg)
+    scan.scan_source(sid, cfg, None, scan.Progress(), time.time())
+    with db() as s:
+        assert store.get_setting(s, "reader_hints", {}) == {normalize_url(src.url): ["lever", "valtech"]}
+    outcome.update(board=None, failed=True)  # the remembered platform gave nothing, no other found
+    scan.scan_source(sid, cfg, None, scan.Progress(), time.time())
+    with db() as s:
+        assert store.get_setting(s, "reader_hints", {}) == {}
+
+
+def test_the_offers_the_user_applied_to_are_kept_with_their_title_company_and_date(monkeypatch, tmp_path):
+    """The user's request (27 Nov 2026): a check to save the job they applied to. Its title, company, place and link are
+    kept in their applications, never cleared with the session's offers; an application made elsewhere is added by hand."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}", connect_args={"check_same_thread": False})
+    store.Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    monkeypatch.setattr(store, "SessionLocal", Session)
+    monkeypatch.setattr(store, "scan_running_elsewhere", lambda: False)
+    with Session() as s:
+        j = _job(1, title="Ingénieur IA", source=None, employer="Thales")
+        s.add(j)
+        s.commit()
+        store.set_applied(s, j, True, "https://careers.thales.com/job/1")
+        store.set_applied(s, j, True)  # ticked twice: one application
+        a = s.query(store.Application).one()
+        assert (a.title, a.employer, a.location, a.url, a.status) == ("Ingénieur IA", "Thales", "Paris, France",
+                                                                    "https://careers.thales.com/job/1", "applied")
+        assert set(store.applied_offers(s)) == {j.uid, "https://careers.thales.com/job/1"}
+        store.add_application(s, "Data Scientist", "Doctolib", "https://jobs.lever.co/doctolib/1/", note="via a job board")
+        assert s.query(store.Application).count() == 2 and "https://jobs.lever.co/doctolib/1" in store.applied_offers(s)
+    assert store.wipe_session_data()  # a new session: the offers go, the applications stay
+    with Session() as s:
+        assert s.query(store.Job).count() == 0 and s.query(store.Application).count() == 2
+        j = _job(1, title="Ingénieur IA", source=None, employer="Thales")  # read again by the next scan: still applied
+        s.add(j)
+        s.commit()
+        assert j.uid in store.applied_offers(s)
+        store.set_applied(s, j, False)  # unticked: removed
+        assert [x.title for x in s.query(store.Application)] == ["Data Scientist"]

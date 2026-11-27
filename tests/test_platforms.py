@@ -2866,3 +2866,110 @@ def test_a_list_whose_offers_are_all_before_the_range_is_not_read_again_by_the_a
     assert jobs == [] and not ai_read  # the list was read: nothing new for the AI page reader
     assert "+board-page" not in st.platform  # the page naming its own address is not "the company's page on a job board"
     assert company_board_page(f, me) == ""
+    # Zama (27 Nov 2026): its one offer left out by its title, not its date: the same, no AI page reader
+    zama = ('<html><h1></h1><h2>Zama</h2><a href="/jobs/it-administrator_paris"><h3>Business Developer Sales Manager</h3></a>'
+            '<a href="/jobs/candidatures-spontanees">Candidature spontanée</a></html>')
+    st = ScanState()
+    jobs = [j for pg in crawl_source(F({"zama.welcomekit.co": zama}), "https://zama.welcomekit.co/", {**CFG(), "_keys": {}},
+                                     set(), st) for j in pg.jobs]
+    assert jobs == [] and st.skipped == 1 and not ai_read, (jobs, st.skipped)
+    # a page announcing 120 offers whose list gave 1 (left out): most offers were not recognised, the AI page reader reads it
+    many = zama.replace("<h2>Zama</h2>", "<h2>Zama</h2><p>120 offres d'emploi</p>")
+    monkeypatch.setattr(crawler, "crawl_sitemap", lambda *a, **k: iter(()))  # (its sitemap, tried for the missing offers)
+    st = ScanState()
+    list(crawl_source(F({"zama.welcomekit.co": many}), "https://zama.welcomekit.co/", {**CFG(), "_keys": {}}, set(), st))
+    assert st.announced == 120 and ai_read, st.announced
+    # a lab page whose lists usually hold 23 offers (the website's memory) gave 4 links, all before the range: its offers
+    # are written on the page and those links were a few of them, the AI page reader reads it (LIRIS, 27 Nov 2026)
+    from jobfinder.web import normalize_url
+    lab = "https://liris.example.fr/en/emplois/offres-de-stage"
+    ai_read.clear()
+    f = F({"offres-de-stage": page.replace(me, lab)})
+    list(crawl_source(f, lab, {**CFG(), "_keys": {}, "_usual": {normalize_url(lab): 23}}, set(), ScanState()))
+    assert ai_read and any("usually 23" in n for n in f.notes), f.notes
+    # the same page usually giving 6: the list was whole, no AI reading; nor on a job board, whatever its memory says
+    ai_read.clear()
+    list(crawl_source(F({"offres-de-stage": page.replace(me, lab)}), lab, {**CFG(), "_keys": {}, "_usual": {normalize_url(lab): 6}},
+                      set(), ScanState()))
+    list(crawl_source(F({"entreprises/adentis-116378.html": page}), me, {**CFG(), "_keys": {}, "_usual": {normalize_url(me): 27}},
+                      set(), ScanState()))
+    assert not ai_read
+
+
+def test_a_career_page_that_redirects_to_its_platform_is_read_there_with_the_offers_in_its_page_data(monkeypatch):
+    # NAVER LABS Europe (27 Nov 2026): 'europe.naverlabs.com/careers' redirects to its WeRecruit career site, whose home links
+    # its list ('See all jobs', relative links); the list page holds one link (the spontaneous application) and its offers in
+    # its data ('window.allOffers = [...]'). Read against the first address, the links led nowhere: the AI browser found 1
+    # offer of 5 (6 the day before)
+    import json as _json
+    from jobfinder import crawler
+    from jobfinder.crawler import crawl_generic
+    from test_adapters import R
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    home = ('<html><h1>Careers</h1><a href="/en/lab/offers/spontaneous-application-c0650f">Spontaneous application</a>'
+            '<a href="/en/redirectToPage/42932">See all jobs</a><a href="/en/lab/life-in-grenoble">Life in Grenoble</a></html>')
+    offers = [{"Title": {"en-gb": f"Research Scientist {i}"}, "TitleTranslated": f"Research Scientist {i} F/M", "Slug": f"ab{i}",
+               "Url": f"https://careers.werecruit.io/en/lab/offers/research-scientist-{i}-ab{i}", "Address_City": "Meylan",
+               "PublicationStartDate": f"{TODAY}T09:31:16.11+00:00", "TypeTranslated": "Permanent contract"} for i in range(5)]
+    listing = ('<html><h1>Open positions</h1><a href="/en/lab/offers/spontaneous-application-c0650f">Spontaneous application</a>'
+               f'<script type="text/javascript">\n    window.allOffers = {_json.dumps(offers)};\n</script></html>')
+
+    class F(FakeFetcher):
+        def get(self, url, **kw):
+            self.calls.append(url)
+            if "europe.lab.com/careers" in url:
+                return R("https://careers.werecruit.io/en/lab", home)  # redirected
+            if url.endswith("/en/redirectToPage/42932"):
+                return R("https://careers.werecruit.io/en/lab/offers", listing)
+            if "careers.werecruit.io/en/lab/offers/" in url:
+                return R(url, "<html><main><h1>Research Scientist</h1>" + "Machine learning for robotics. " * 20 + "</main></html>")
+            raise ConnectionError(f"HTTP 404 {url}")
+
+        def robots_ok(self, url):
+            return True
+    f = F({})
+    jobs = [j for pg in crawl_generic(f, "https://europe.lab.com/careers", CFG(), set(), ScanState()) for j in pg.jobs]
+    assert sorted(j["url"] for j in jobs) == sorted(o["Url"] for o in offers), [j["url"] for j in jobs]
+    assert "https://careers.werecruit.io/en/redirectToPage/42932" in f.calls  # the relative link, read from where the page is
+
+
+def test_a_job_platform_found_from_the_company_name_is_remembered_and_read_first_next_time(monkeypatch):
+    """27 Nov 2026: Sia Partners, Valtech, Quobly, Inventiv IT show no offer on their own page; each scan searched their job
+    platform from the company's name again. Found once, it is remembered and read first; forgotten when it gives nothing."""
+    from jobfinder import adapters, crawler
+    from jobfinder.adapters import ADAPTERS, Page
+    from jobfinder.crawler import crawl_source
+    from jobfinder.web import normalize_url
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    monkeypatch.setattr(crawler, "company_board_page", lambda f, url: "")
+    searched = []
+    monkeypatch.setattr(crawler, "guess_board", lambda f, url: searched.append(url) or ("lever", "valtech"))
+    monkeypatch.setattr(crawler, "find_board", lambda f, url: None)
+    offers = {"n": 3}
+
+    def lever(f, arg, cfg, known, st):
+        assert arg == "valtech"
+        yield Page("lever", "https://jobs.lever.co/valtech", [adapters._raw(f"Data Scientist {k}", f"https://jobs.lever.co/valtech/{k}")
+                                                              for k in range(offers["n"])], ordered=False)
+    monkeypatch.setitem(ADAPTERS, "lever", lever)
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    page = "<html><h1>Careers at Valtech</h1><p>Join us.</p></html>"
+    url = "https://www.valtech.com/career/jobs"
+    st = ScanState()
+    jobs = [j for pg in crawl_source(F({"valtech.com/career": page}), url, {**CFG(), "_keys": None}, set(), st) for j in pg.jobs]
+    assert len(jobs) == 3 and st.board == ("lever", "valtech") and searched == [url], (st.platform, st.board)
+    # the next scan: read there first, never searched again
+    hints = {normalize_url(url): ["lever", "valtech"]}
+    st = ScanState()
+    jobs = [j for pg in crawl_source(F({"valtech.com/career": page}), url, {**CFG(), "_keys": None, "_reader_hints": hints}, set(), st)
+            for j in pg.jobs]
+    assert len(jobs) == 3 and st.platform == "lever (remembered board)" and searched == [url], st.platform
+    # the platform gives nothing now: forgotten, the website read as usual (searched again)
+    offers["n"] = 0
+    st = ScanState()
+    list(crawl_source(F({"valtech.com/career": page}), url, {**CFG(), "_keys": None, "_reader_hints": hints}, set(), st))
+    assert st.board_failed and len(searched) == 2, (st.board_failed, searched)

@@ -58,7 +58,7 @@ python -m jobfinder.launch      # the app in its own browser, where 'fill' opens
 Then, in the app:
 
 1. **Settings** → paste one AI key (see below) and describe what you are looking for.
-2. **Search** → upload the website lists (`websites.html` … `websites9.html`, or your own), add your CV, pick a date range.
+2. **Search** → upload the website lists (`websites.html` … `websites10.html`, or your own; `websites10.html`: 16 more ESN, 27 Nov 2026), add your CV, pick a date range.
 3. Press **Start**. Results arrive while the scan runs; the **Results** page sorts them by CV match.
 
 <details>
@@ -124,10 +124,14 @@ field. The applications open in the **same browser as the app**, each in a tab b
   refused sign-in opens *create an account* again, with the same password. A website saying an account already exists
   for your email is signed in to instead. A password you gave for an account you made yourself is never reset by the
   app: a refusal is said. A website asking you to set up two-step verification is left to you (the app never chooses
-  how a code reaches you); its codes are then typed in the app's box.
+  how a code reaches you); its codes are then typed in the app's box. An account is used on its own website and on
+  that company's sign-in and career addresses only: a research lab's website under the same institution's domain
+  (a CNRS group's members' intranet) never gets the institution's account.
 - **Knows each website**: what worked on a website (its buttons, its route, its fields) is kept and used at the next
   visit, and the specifics of known websites ship with the app (`jobfinder/data/apply_sites/`). A page no rule
-  understands is read once, by Claude with an Anthropic key or by the free models of your other keys, structure only.
+  understands is read once, by Claude with an Anthropic key or by the free models of your other keys, structure only;
+  a reading that led nowhere ('no application form found') is forgotten and the page read again at the next visit.
+  An offer shown in a frame still loading (iCIMS) is waited for before the page is read.
 - **Says it plainly** when an offer is applied to by email (with the address), starts with your CV, is gone (its page says
   so, or its address now leads to the website's home page), or when the website turns the window away. A closed offer
   stays marked *(closed)* in the Results table, listed last, without its *fill* link.
@@ -139,10 +143,33 @@ field. The applications open in the **same browser as the app**, each in a tab b
 - **Applications in steps** (Parrot, talentview): a step without any field (a company video) goes on; questions drawn as
   buttons or asked under a heading ('Quelles sont vos prétentions salariales ?') get your answers from Settings, step
   after step; a question the app has no answer for stops the window there, named.
+- **Remembers your own answers**: a question no rule knows ('What is your French level?', 'Combien d'années
+  d'expérience ?'), answered by you in the window, is kept when you click *Continue* (on this computer only,
+  `data/answers.json`) and filled the next time any website asks it, even worded a little differently. Never a password,
+  a consent, a code or a long text; see, correct or forget them in Settings.
+- **Answers the questions forms ask again and again**, from Settings (*Questions forms ask again and again*): your
+  French level, on-site / hybrid work in your city ('We are in the office 4 days a week: does this work for you?'; an
+  office in another city is left to you), EU nationality, years of experience (asked in general only, never 'with C#'),
+  full-time (and the contract type: CDI), current company, applied before, public official, interview adjustments,
+  and 'I don't wish to answer' to
+  voluntary diversity questions. Built from the custom questions of 319 real forms (Greenhouse, Lever, Ashby, Workable).
+  Never answered by the app: an arbitration agreement, or a question about using AI to apply.
+- **Drafts the open questions** ('What are you looking for in a role?') with AI from your CV and the offer's letter, for
+  you to read and correct: only with the AI models allowed to receive your CV, at most 4 a form, never on a website
+  asking for answers written without AI; a question your CV does not answer stays empty. The result names each one.
+- **An offer applied to by email**: *Write the email* opens your mail program with the address, a subject naming the
+  offer and your letter; the CV and letter PDF are beside it to attach. An offer published as a PDF (a research lab's
+  internship) is read for the address it asks to apply to, and gets the same ready email.
+- **Says what is left**: the result names the required questions still empty ('Still to answer (2): …').
+- **Your applications**: tick *I applied to this offer* on an offer's card; its title, company, place, link and the date
+  are kept on the *Applications* page (never cleared with a new session's offers), where you set each one's status
+  (applied, interview, offer, rejected, withdrawn), add a note, remove one, add an application made elsewhere, and
+  export the list (CSV). The Results table marks them (*applied* column, *Applied* view).
 - **Your phone in France**: a country picker beside the phone field is set to France (+33); forms drawn by web components
   (ADP) are read and filled too.
 - **Never** submits the application, presses a *one-click apply*, solves a captcha or ticks a newsletter box; a
-  website's terms and a form's required consent box only if you allow it. You check and submit.
+  website's terms and a form's required consent box (or consent list: 'GDPR Notice', 'I certify that the information
+  provided…', answered 'Acknowledge' / 'Yes') only if you allow it. You check and submit.
 - Tested on 20 Nov 2026 on one live offer of each of the 367 websites with offers in the lists: 247 forms reached and
   filled, 184 of them with nothing left but the CV and the offer's own questions; the others need an account you make
   yourself (Workday), a captcha, an email, or are blocked by the website.
@@ -219,15 +246,23 @@ stateDiagram-v2
 
 - **Second try** for every website that failed, after the others; one website's error never stops the rest.
 - **Resume** an unfinished scan: only the websites not read and the offers not analysed are done again.
+- **Waits out a lost connection** (a mobile hotspot that drops): when the computer itself is offline, the scan waits
+  for the connection (up to 15 minutes) and asks again, instead of failing the websites; the window says it plainly.
 - **Polite and resilient**: one request per second per server, Workday's servers paced as one (its websites read one
   after another, beside the others, so each gets Workday's whole pace), a "slow down" (HTTP 429) honoured for every
   website on that server, a server that stops answering left alone for 10 minutes.
 - **Offers of the last 24 hours are kept** with their analysis: the next scan does not open or analyse them again,
   which saves time and AI quota.
+- **Remembers where each website's offers are**: a company whose own page shows no offer has its job platform found from
+  its name (Sia Partners, Valtech, Quobly); that platform is then read first at the next scans, and searched again only
+  when it gives nothing.
+- **Knows how many offers a website usually has**: a list giving half of them or less (a lab page whose few links were
+  taken for its offers: LIRIS, Master IASD) is read again by the AI page reader, which finds the offers written on the
+  page. A job platform named only inside the page's script (`".../boards/" + ghSlug`, Bioptimus) is found too.
 - **Light on memory** (a 7.5 GB PC, the browser and editor open): at most 2 browsers read websites at once, the AI
   browser reader included, plus 1 for job pages, started afresh every 40 pages. In the 26 Nov 2026 test a full scan
   used 1 to 1.7 GB, more for a moment on very heavy pages.
-- **382 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
+- **406 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
 
 ## Responsible use
 

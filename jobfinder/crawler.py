@@ -509,7 +509,9 @@ def no_openings(soup) -> str:
 
 
 def _error_page(soup) -> bool:
-    head = (soup.find("h1") or soup.title)
+    # the first heading that says something: an empty <h1> is no 'Error' (Zama's Welcome Kit page, 26 Nov 2026: read as dead,
+    # then 'moved' to one of its own offers)
+    head = next((h for h in soup.find_all("h1") if h.get_text(strip=True)), None) or soup.title
     return bool(head) and is_boilerplate_title(head.get_text(" ", strip=True)) and len(soup.get_text(" ", strip=True)) < 4000
 
 
@@ -596,6 +598,12 @@ def crawl_generic(f, url, cfg, known, st):
             try:
                 r = f.request("POST", posts[key][0], data=posts[key][1]) if key in posts else f.get(page_url)
                 soup = BeautifulSoup(r.text, PARSER)
+                final = getattr(r, "url", None)
+                if isinstance(final, str) and final.startswith("http") and normalize_url(final) != key:
+                    # the address redirected (NAVER LABS Europe, 27 Nov 2026: 'europe.naverlabs.com/careers' -> its WeRecruit
+                    # career site): the page's links are read against the address it is at, as a browser does
+                    page_url = final
+                    seen_pages.add(normalize_url(final))
                 dead = n == 1 and _error_page(soup)
             except ConnectionError as e:
                 if not (n == 1 and re.search(r"HTTP 40[49]|HTTP 410", str(e))):
@@ -644,9 +652,14 @@ def crawl_generic(f, url, cfg, known, st):
                 full = _all_offers_link(soup, page_url)
                 if full and normalize_url(full) not in seen_pages and f.robots_ok(full):
                     try:
-                        s2 = BeautifulSoup(f.get(full).text, PARSER)
+                        r2 = f.get(full)
+                        full = r2.url if isinstance(getattr(r2, "url", None), str) and r2.url.startswith("http") else full
+                        s2 = BeautifulSoup(r2.text, PARSER)
                         links2 = _job_links(s2, full, set())
-                        if len(links2) > 2 * max(len(links), 1) and len(links2) >= 5:
+                        # its offers as links, or as the page's own data (WeRecruit, 27 Nov 2026: 'window.allOffers', one
+                        # link: the spontaneous application)
+                        more = max(len(links2), len(_jsonld_jobs(s2, full) or embedded_jobs(s2, full)))
+                        if more > 2 * max(len(links), len(jobs), 1) and more >= 5:
                             f.note(f"the page shows {len(links)} offers and links all of them: reading {full[:100]}")
                             soup, page_url, key, links = s2, full, normalize_url(full), links2
                             jobs = _jsonld_jobs(soup, page_url) or embedded_jobs(soup, page_url)
@@ -1075,26 +1088,54 @@ def company_board_page(f, url) -> str:
     return found[0] if len(found) == 1 else ""
 
 
+_LIST_WORDS = re.compile(r"positions?|openings?|vacanc|opportunit|postes?|annonces?|search|recherche", re.I)
+
+
 def suggest_page(f, url):
     """A dead career page: the website's home page usually links its new address. Only a suggestion, for the user to check."""
     p = urlparse(url)
     home = f"{p.scheme}://{p.netloc}/"
     try:
-        soup = BeautifulSoup(f.get(home).text, PARSER)
+        r = f.get(home)
+        soup = BeautifulSoup(r.text, PARSER)
     except Exception:
         return ""
+    # the home page moved to another name (Astek, 27 Nov 2026: 'astekgroup.fr' -> 'astek.net', its career page there;
+    # Margo: 'margo-group.com' -> 'margo.com'): its links are read against the address it is at
+    final = getattr(r, "url", None)
+    if isinstance(final, str) and final.startswith("http") and urlparse(final).hostname:
+        home, p = final, urlparse(final)
     site = (p.hostname or "").removeprefix("www.")
+    cands = []
     for a in soup.find_all("a", href=True):
         u = normalize_url(urljoin(home, a["href"]))
-        if (_CAREER_LINK.search(a.get_text(" ", strip=True)) or _CAREER_LINK.search(urlparse(u).path.replace("-", " "))) \
+        text = a.get_text(" ", strip=True)
+        last = urlparse(u).path.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
+        if is_job_path(urlparse(u).path) and not (_CAREER_LINK.search(text) or _CAREER_LINK.search(last)
+                                                  or _LIST_WORDS.search(last)):
+            continue  # one offer of the list ('/jobs/it-administrator_paris'), never the career page
+        if (_CAREER_LINK.search(text) or _JOIN_TEXT.match(text) or _CAREER_LINK.search(urlparse(u).path.replace("-", " "))) \
                 and (urlparse(u).hostname or "").endswith(site) and u != normalize_url(url) and syntactic_ok(u) \
-                and (urlparse(u).path.strip("/") or _CAREER_HOST.match(urlparse(u).hostname or "")):
-            try:
-                if f.robots_ok(u) and not _error_page(BeautifulSoup(f.get(u).text, PARSER)):
-                    return u
-            except Exception:
-                continue
+                and (urlparse(u).path.strip("/") or _CAREER_HOST.match(urlparse(u).hostname or "")) and u not in cands:
+            cands.append(u if not _NAMES_OFFERS.search(f"{text} {urlparse(u).path}") else (u, 0))
+    # the link naming the offers first (Margo, 27 Nov 2026: its menu 'Carrières internationales' before 'Nos offres')
+    cands = [c[0] for c in cands if isinstance(c, tuple)] + [c for c in cands if not isinstance(c, tuple)]
+    for u in list(dict.fromkeys(cands)):
+        try:
+            if f.robots_ok(u) and not _error_page(BeautifulSoup(f.get(u).text, PARSER)):
+                return u
+        except Exception:
+            continue
     return ""
+
+
+# a link saying 'join' + the company ('Rejoindre Ekimetrics', 27 Nov 2026), never a newsletter, a community, an event
+_JOIN_TEXT = re.compile(r"\s*(?:rejoindre|join)\b(?!.*(?:newsletter|communaut|community|webinar|event|[ée]v[ée]nement|club))",
+                        re.I)
+# a link naming the offers ('Nos offres'). Its own name: _OFFER_WORDS (above) is the words of an offer's page (27 Nov 2026:
+# this list once took that name and the job pages were no longer recognised)
+_NAMES_OFFERS = re.compile(r"\b(?:nos |our |les |all )?(?:offres?|offers?|jobs?|emplois?|postes?|positions|opportunit\w*|vacanc\w*)\b",
+                          re.I)
 
 
 _UNSUPPORTED = {"linkedin.com": "LinkedIn shows jobs only to signed-in members: add the company's own career page instead",
@@ -1510,6 +1551,25 @@ def crawl_source(f, url, cfg, known, st):
 
 
 def _crawl_source(f, url, cfg, known, st):
+    hint = (cfg.get("_reader_hints") or {}).get(normalize_url(url))
+    if hint and hint[0] in ADAPTERS:
+        # the job platform this website's offers were found on at an earlier scan (from the company's name): read first,
+        # without searching for it again (27 Nov 2026: Sia Partners, Valtech, Quobly, Inventiv IT, each scan)
+        arg = tuple(hint[1]) if isinstance(hint[1], list) else hint[1]
+        listed = 0
+        try:
+            for pg in ADAPTERS[hint[0]](f, arg, cfg, known, st):
+                listed += len(pg.jobs) + pg.out + pg.seen
+                yield pg
+        except AccessError:
+            raise
+        except Exception as e:
+            f.note(f"the job platform remembered for this website ({hint[0]}) failed: {str(e)[:100]}")
+        if listed:
+            st.platform, st.board = f"{hint[0]} (remembered board)", (hint[0], arg)
+            return
+        st.board_failed = True
+        f.note(f"the job platform remembered for this website ({hint[0]}) gave nothing now: searching again")
     host = (urlparse(url).hostname or "").lower()
     if host.endswith("welcometothejungle.com"):
         alt = wttj_alternative(f, url)
@@ -1572,7 +1632,7 @@ def _crawl_source(f, url, cfg, known, st):
             raise blocked  # the board gave nothing either: the website stays 'blocked', with its real reason
         return
     st.platform = name
-    found, read, places, dates, listed_out = 0, set(), Counter(), [], 0
+    found, read, places, dates, listed_out, listed_seen = 0, set(), Counter(), [], 0, 0
     if name in ADAPTERS:
         f.note(f"platform: {name}")
         try:
@@ -1611,6 +1671,7 @@ def _crawl_source(f, url, cfg, known, st):
         for pg in crawl_generic(f, url, cfg, known, st):
             found += len(pg.jobs)
             listed_out += pg.out
+            listed_seen += pg.seen
             got.update(normalize_url(j["url"]) for j in pg.jobs)
             for j in pg.jobs:
                 loc = classify_location(j.get("location"), j.get("country_hint"), j.get("remote_hint"))
@@ -1655,14 +1716,18 @@ def _crawl_source(f, url, cfg, known, st):
             if board:
                 f.note(f"job board found from the company name: {board[0]} '{board[1]}'")
                 st.platform = f"{board[0]} (guessed board)"
+                listed = 0
                 try:
                     for pg in ADAPTERS[board[0]](f, board[1], cfg, known, st):
                         found += len(pg.jobs)
+                        listed += len(pg.jobs) + pg.out + pg.seen
                         yield pg
                 except Exception as e:
                     if found:
                         raise
                     f.note(f"{board[0]} board not read: {str(e)[:120]}")
+                if listed:  # remembered for the next scans (read first, no search)
+                    st.board = (board[0], board[1])
     if (mode == "auto" and cfg.get("_keys") is not None and own == url and not is_job_board(url) and name == "generic"
             and found and places[False] >= 5 and places[False] > 3 * places[True] and norm(cfg.get("site_filter_location") or "") in ("france", "fr")):
         # nothing above could set this website's filter to France: the AI uses its filters like a person would
@@ -1673,8 +1738,20 @@ def _crawl_source(f, url, cfg, known, st):
         return
     # offers written on the page itself (lab pages). Not when the list was read and its offers, with their own pages, were all
     # before the date range: the AI page reader only met them again and gave them invented addresses ('?jboffer=' in place of
-    # Hellowork's '/fr-fr/emplois/85312976.html': Adentis on 24 and 26 Nov 2026, one AI call per scan for nothing)
-    if found == 0 and mode == "auto" and cfg.get("_keys") is not None and not listed_out:
+    # Hellowork's '/fr-fr/emplois/85312976.html': Adentis on 24 and 26 Nov 2026, one AI call per scan for nothing). Nor when
+    # they were left out by their title or place (Zama, 27 Nov 2026: its one offer 'IT Administrator' and its spontaneous
+    # application, read again). Unless the page announces far more offers than the list gave (most of them not recognised),
+    # or its lists usually hold at least twice as many (the website's memory): a lab page whose offers are written on it
+    # and whose few links the list took as offers (LIRIS internships: 4 links read, 23 offers on the page; Master IASD 6 of
+    # 21; Centre Borelli 1 of 3, 27 Nov 2026: all before the range, the AI page reader skipped, 15 offers lost). Never on a
+    # job board, whose lists are what they are (Adentis on Hellowork)
+    left_out = listed_out + st.skipped + st.abroad
+    usual = (cfg.get("_usual") or {}).get(normalize_url(url), 0)
+    short = usual >= 2 and 2 * (left_out + listed_seen) <= usual and not is_job_board(url) and not st.stopped_by_date
+    read_all = left_out and not (st.announced and left_out + listed_seen < 0.5 * st.announced) and not short
+    if left_out and short:
+        f.note(f"the list gave {left_out + listed_seen} offers, usually {usual}: the AI page reader reads the page")
+    if found == 0 and mode == "auto" and cfg.get("_keys") is not None and not read_all:
         from .pagereader import read_page
         try:
             ai = [j for pg in read_page(f, url, cfg, known, st) for j in pg.jobs]

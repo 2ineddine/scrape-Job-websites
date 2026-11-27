@@ -82,6 +82,27 @@ def test_detect_from_page():
     assert detect_from_page(wp, "https://www.smartpoint.fr/carrieres/",
                             '<link rel="https://api.w.org/" href="https://www.smartpoint.fr/wp-json/">') == \
         ("wordpress", ("https://www.smartpoint.fr/wp-json/", ["offre-emploi"]))
+    # U-Space (27 Nov 2026): WordPress without the link to its data's address: the standard one, asked once
+    wp2 = FakeFetcher({"u-space.fr/wp-json/wp/v2/types": {"page": {"rest_base": "pages"}, "job-offer": {"name": "Job offers",
+                                                                                                         "rest_base": "job-offer"}}})
+    theme = '<link rel="stylesheet" href="https://www.u-space.fr/wp-content/themes/us/style.css"><a href="/job-offer/x/">x</a>'
+    assert detect_from_page(wp2, "https://www.u-space.fr/carrieres", theme) == ("wordpress", ("https://www.u-space.fr/wp-json/",
+                                                                                              ["job-offer"]))
+    calls = FakeFetcher({"u-space.fr/wp-json/wp/v2/types": {"page": {"rest_base": "pages"}}})
+    assert detect_from_page(calls, "https://www.u-space.fr/carrieres", theme) == ("wordpress", ("https://www.u-space.fr/wp-json/",
+                                                                                                ["job-offer"]))
+    assert calls.calls == []  # its types, asked a moment ago, are not asked again (~30 Station F pages, one website)
+    from jobfinder import adapters
+    adapters._WP_TYPES.clear()
+    assert detect_from_page(FakeFetcher({}), "https://www.u-space.fr/carrieres", theme) is None  # (no data address: as before)
+    assert adapters._WP_TYPES == {}  # (a failed request is never kept)
+    # Bioptimus (27 Nov 2026): the board's name only in a script variable, the address built from it ('/boards/" + ghSlug')
+    bio = ('<script>\nconst ghSlug = "bioptimus8"; \n</script><script>fetch(\n "https://boards-api.greenhouse.io/v1/boards/" +'
+           '\n ghSlug + "/departments/"\n)</script>')
+    assert detect_from_page(f, "https://www.bioptimus.com/careers", bio) == ("greenhouse", "bioptimus8")
+    assert detect_from_page(f, "https://x.com/careers", bio.replace('" +\n ghSlug + "', "${ghSlug}").replace('"https', "`https")
+                            .replace('departments/"', "departments/`")) == ("greenhouse", "bioptimus8")
+    assert detect_from_page(f, "https://x.com/careers", bio.replace("const ghSlug", "const other")) is None  # (unknown name)
 
 
 def test_workday_list_detail_and_france_facet():
@@ -199,6 +220,20 @@ def test_wordpress_rest():
     assert jobs[0]["title"] == "AI Engineer LLM & ML (H/F)" and jobs[0]["location"] == "Paris"
     assert jobs[0]["date"].strftime("%Y-%m-%d") == TODAY and jobs[1]["date"].strftime("%Y-%m-%d") == OLD
     assert len(f.calls) == 1  # the old offer is not opened (DATE FIRST)
+    # 3 pages of offers, newest first, the first ending before the range: finished there, and said (never 'fewer offers
+    # than usual': Medianesysteme, 170 offers, 50 read)
+    g = FakeFetcher({})
+    g.get = lambda url, **kw: (g.calls.append(url), R(url, js=items, headers={"X-WP-TotalPages": "3"}))[1]
+    st = ScanState()
+    list(crawl_wordpress(g, ("https://w.fr/wp-json/", ["offre"]), CFG(), set(), st))
+    assert st.stopped_by_date and len(g.calls) == 1, g.calls
+    # U-Space (27 Nov 2026): no text, the place only in the offer's terms ('location-toulouse-aerospace-b612'): taken there
+    items[:] = [{"id": 3, "date_gmt": f"{TODAY}T08:00:00", "link": "https://w.fr/job-offer/lead/", "title": {"rendered": "Tech Lead"},
+                 "class_list": ["post-3", "job-offer", "type-job-offer", "contract-cdi", "location-toulouse-aerospace-b612"]}]
+    f.calls.clear()
+    jobs = list(crawl_wordpress(f, ("https://w.fr/wp-json/", ["offre"]), CFG(), set(), ScanState()))[0].jobs
+    assert jobs[0]["location"] == "Toulouse Aerospace B612", jobs[0]["location"]
+    assert "class_list" in f.calls[0]
 
 
 def test_embedded_next_data():

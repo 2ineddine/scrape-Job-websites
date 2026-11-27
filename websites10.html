@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Open Multiple Tabs</title>
+</head>
+<body>
+    <script>
+        // Add your URLs here
+        // ESN (IT services and engineering consulting firms) not yet in websites.html to websites9.html, found on
+        // 27 Nov 2026: each company's home page -> its career page (the app's own rule), then read with the app's reader
+        // (plain requests, all dates). The numbers are the offers its list gave that day. Already in the other files and
+        // left out here: Alten, Devoteam, Ekimetrics, SFEIR, Margo, Fifty-five, Theodo (Padok, Sicara), Artefact, Magellan
+        // (Exakis Nelite), Onepoint (Stack Labs), Talan (Micropole), Infotel. Not readable from this network: Segula
+        // (its website does not answer; its SmartRecruiters page is out of date), Apside (its Recruitee board is gone),
+        // Ippon (already read through its Lever board). Read by the full scan on 27 Nov 2026 and showing no offer (no job
+        // platform in their pages either), so left out: Klee Group, Econocom, Arolla, act digital (formerly Alter Solutions).
+        const urls = [
+            // Read with their offers
+            'https://www.valtech.com/career/jobs',  // Valtech: digital ESN (its Greenhouse board, ~135)
+            'https://positivethinking.tech/careers',  // Positive Thinking Company: data, AI, cloud (iCIMS, ~104)
+            'https://astek.net/career',  // Astek: engineering and IT (Teamtailor, ~34; its Hellowork page is in websites8)
+            'https://www.silamir.com/nos-offres',  // Silamir (~10)
+            'https://scc.teamtailor.com/jobs',  // SCC France: infrastructure and cloud (~5)
+            'https://www.infogene.fr/nos-offres',  // Infogene (~5)
+            'https://xebia.com/careers',  // Xebia: data, AI, cloud (Greenhouse)
+            'https://inventiv-it.fr/carriere',  // Inventiv IT (its SmartRecruiters board)
+            'https://www.ekino.fr/carriere',  // Ekino (Havas)
+            'https://www.computacenter.com/careers',  // Computacenter
+
+            // Read, every offer of that day left out by the profile (titles, places)
+            'https://careers.amaris.com/',  // Amaris Consulting (~8 read)
+            'https://www.avanade.com/fr-fr/career',  // Avanade: Microsoft data and AI (~24 read)
+            'https://talents.mc2i.fr/',  // mc2i (~3 read)
+            'https://www.takima.fr/takiculture/carrieres',  // Takima (~8 read)
+
+            // Offers loaded by a script: read by the scan's AI page reader, or on the job platform the page links
+            'https://www.wescale.fr/nous-rejoindre',  // WeScale: cloud (~3)
+            'https://apply.workable.com/sword-group/',  // Sword Group: its Workable board (~54, mostly in the UK)
+        ];
+
+        urls.forEach(url => {
+            window.open(url, '_blank');
+        });
+
+        // Close the original blank tab (optional)
+        window.close();
+    </script>
+</body>
+</html>

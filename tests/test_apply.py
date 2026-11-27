@@ -1,5 +1,7 @@
 """'Open and fill the application': which field asks for what, what goes in it, and a real form filled in a browser. The
 window never submits, never touches a file, a password or a consent box, and never replaces a value already there."""
+import json
+
 import pytest
 
 from jobfinder.apply import (MAX_LINES, clamp_lines, field_kind, fill_page, form_message, form_values, has_form, pick_option,
@@ -38,7 +40,8 @@ def test_fields_are_recognised_in_french_and_english():
     assert field_kind({"tag": "textarea", "type": "textarea", "label": "Lettre de motivation"}) == "cover_letter"
     assert field_kind({"tag": "textarea", "type": "textarea", "label": "Commentaires"}) is None  # a free box: left alone
     # someone else's details or a company's are never the user's
-    assert field_kind(F("Nom de l'entreprise actuelle")) is None and field_kind(F("Nom du référent")) is None
+    # the user's own current company is theirs to give (Settings, 27 Nov 2026); someone else's referent never
+    assert field_kind(F("Nom de l'entreprise actuelle")) == "current_company" and field_kind(F("Nom du référent")) is None
     assert field_kind(F("Nom d'utilisateur")) is None and field_kind(F("Indicatif pays")) == "phone_code"  # +33 (20 Nov 2026)
 
 
@@ -145,6 +148,34 @@ def test_each_website_gets_its_own_strong_password_kept_on_this_computer_only(tm
     assert account_site("https://career5.successfactors.eu/career?company=Atos&career_job_req_id=1") == \
         "career5.successfactors.eu/atos" != account_site("https://career5.successfactors.eu/careers?company=allianz")
     assert account_site("https://sanofi.wd3.myworkdayjobs.com/fr-FR/SanofiCareers/login") == "sanofi.wd3.myworkdayjobs.com"
+
+
+def test_an_institution_s_other_websites_never_use_its_account(tmp_path):
+    """27 Nov 2026: GdR IASIS ('gdr-iasis.cnrs.fr', a research group's website) linked its members' intranet; the app took
+    the CNRS jobs account ('emploi.cnrs.fr', same domain) for it, was refused, marked that account 'wrong password' and
+    opened the intranet's 'forgotten password'. One domain shares an account only between its own sign-in and career
+    addresses; the name of the domain itself is never the word two addresses share."""
+    from jobfinder.apply import _account_key, account, load_accounts, set_account
+    d = {"emploi.cnrs.fr": {}, "ibm.com": {}, "jobs.inria.fr": {}, "talentsoft.akka-technologies.com": {},
+         "jobs.sorbonne-universite.fr": {}}
+    for lab in ("gdr-iasis.cnrs.fr", "liris.cnrs.fr", "team-scool.inria.fr", "isir.sorbonne-universite.fr"):
+        assert _account_key(lab, d) is None, lab
+    assert _account_key("cnrs.fr", d) == "emploi.cnrs.fr" and _account_key("recrutement.inria.fr", d) == "jobs.inria.fr"
+    assert _account_key("login.ibm.com", d) == "ibm.com" and _account_key("careers.ibm.com", d) == "ibm.com"
+    assert _account_key("3ds.com", {"talentacquisition.3ds.com": {}}) == "talentacquisition.3ds.com"  # (its career address)
+    assert _account_key("akka-cand.talent-soft.com", d) == "talentsoft.akka-technologies.com"  # (two domains: their words)
+    path = tmp_path / "accounts.json"
+    account("emploi.cnrs.fr", "me@example.org", create=True, path=path)
+    set_account("emploi.cnrs.fr", path, state="created")
+    assert account("gdr-iasis.cnrs.fr", "me@example.org", path=path) is None
+    set_account("gdr-iasis.cnrs.fr", path, state="wrong_password")  # (a refusal there)
+    assert load_accounts(path)["emploi.cnrs.fr"]["state"] == "created"  # the CNRS account untouched
+    # and its 'Accès à l'intranet GdR IASIS' is never pressed as the offer's 'apply' (an AI reading chose it)
+    from jobfinder.apply import _NOT_APPLY
+    for t in ("Accès à l'intranet GdR IASIS", "Espace membres", "Members area", "Extranet"):
+        assert _NOT_APPLY.search(t), t
+    for t in ("Postuler à cette offre", "Apply for this job", "Je postule", "Candidater"):
+        assert not _NOT_APPLY.search(t), t
 
 
 # --------------------------------------------------------------------------- what kind of page
@@ -493,8 +524,223 @@ def test_the_apply_button_is_the_surest_one_and_never_the_one_that_sends_a_form(
     assert rank("Skip to main content", tag="a", href="") is None  # a link within the page ('/apply/…#main') is no step
 
 
+def test_answers_written_in_words_and_questions_the_app_knows_since_27_nov():
+    """26 Nov 2026 fill check, required fields left empty: 'Right away', 'I have a permit to work in France', 'bac +4/5'
+    (a Master), 'Phone Device Type' (Workday: Mobile), 'Where did you hear about…', 'À partir de quelle date êtes-vous
+    disponible ?', 'Legal Name', 'Highest Diploma/qualification'; 'Which country are you based in?' is no yes/no question."""
+    from jobfinder.apply import pick_option
+    v = form_values({**AP, "availability": "immediately", "work_authorization": "yes", "degree": "Master"})
+    pick = lambda opts, kind: (lambda i: opts[i - 1] if i else None)(pick_option([""] + opts, kind, v.get(kind, "")))  # noqa: E731
+    assert pick(["Right away", "In less than 3 months", "In more than 3 months"], "availability") == "Right away"
+    assert pick(["I have an EEUU nationality", "I have a permit to work in France", "I would need to request authorization"],
+                "work_authorization") == "I have a permit to work in France"
+    assert pick(["I do not have a permit to work in France", "I would need a work permit"], "work_authorization") is None
+    assert pick(["< bac", "bac", "bac +2/3", "bac +4/5", "autres"], "degree") == "bac +4/5"
+    assert pick(["Landline", "Mobile"], "phone_type") == "Mobile"
+    assert pick(["1 mois", "Aucun", "3 mois"], "availability") == "Aucun"  # a notice period: none, available now
+    # 'Comment avez-vous connu WeScale ?' (27 Nov 2026) without the company's website in its list: its 'Autre', never a guess
+    assert pick(["LinkedIn", "Welcome to the Jungle", "Cooptation", "Autre"], "how_heard") == "Autre"
+    assert pick(["LinkedIn", "Le site WeScale", "Autre"], "how_heard") == "Le site WeScale"
+    assert pick(["LinkedIn", "Indeed"], "how_heard") is None
+    kinds = {"Where did you hear about Pennylane?": "how_heard", "À partir de quelle date êtes-vous disponible ?": "availability",
+             "Quand serais-tu disponible pour commencer ?": "availability", "Legal Name": "full_name",
+             "Highest Diploma/qualification": "degree", "Which country are you currently based in?": "country",
+             "Where are you currently located?": "city", "Phone Device Type*": "phone_type", "Phone number*": "phone",
+             "Are you based in Paris?": "relocation", "In what cities are you available to work?*": "city",
+             "When is your graduate date?": "grad_year", "Quelles sont vos attentes salariales ?": "salary"}
+    for label, kind in kinds.items():
+        assert field_kind(F(label)) == kind, (label, field_kind(F(label)))
+    # 'Quelles sont vos motivations pour rejoindre Pennylane ?' (27 Nov 2026): the letter, in its text box
+    assert field_kind({"tag": "textarea", "label": "Quelles sont vos motivations pour rejoindre Pennylane ?"}) == "cover_letter"
+    # a Yes / No question naming an employer is still the user's question (Lever, 360learning): never 'someone else's field'
+    lever = "Will you now or in the future require employer sponsorship or immigration support to work in this country? ✱ Yes No"
+    assert field_kind({"tag": "input", "type": "radio", "label": "Yes", "name": "cards[a][field1]", "group": lever}) == "sponsorship"
+
+
+BANK = {**AP, "french_level": "native", "nationality": "Française", "onsite": "yes", "eeo": "decline", "full_time": "yes",
+        "years_experience": "1", "english_level": "C2"}
+
+
+def test_the_questions_forms_ask_again_and_again_are_read_and_answered_from_settings():
+    """27 Nov 2026: the custom questions of 319 offers' forms (Greenhouse, Lever, Ashby, Workable) were collected; the
+    recurring ones the app did not know get the user's answers from Settings. Never an arbitration agreement nor a
+    question about using AI; years of experience only in general; an office in another city left to the user."""
+    from jobfinder.apply import _office_elsewhere, pick_option
+    kinds = {"What is your French level?": "french", "Do you speak French fluently ?": "french",
+             "Are you a national of a Member State of the European Union, the European Economic Area, or Switzerland?": "eu_national",
+             "Combien d'années d'expérience professionnelle as-tu dans un poste similaire ?": "years_experience",
+             "How many years of experience do you have?": "years_experience", "Are you seeking a full-time role?": "full_time",
+             "We are in office 5 days a week. Does this work for you?": "onsite", "Current company": "current_company",
+             "Have you ever interviewed at Anthropic before?": "applied_before", "VeteranStatus": "eeo", "Race": "eeo",
+             "Have you or a Close Family Member been a Public Official in the last 5 years?": "public_official",
+             "Do you require any reasonable accommodations or adjustments for the interview process?": "accommodation",
+             "Please read the arbitration agreement below": "never",
+             "Have you answered all required questions yourself, without using AI-generated responses?": "never",
+             "Please can you tell us how you found us?": "how_heard",
+             "When is the earliest you would want to start working with us?": "availability",
+             "Do you currently hold a valid work permit for France?": "work_authorization",
+             "Do you have any of the below qualifications?": "degree"}
+    for label, kind in kinds.items():
+        assert field_kind(F(label)) == kind, (label, field_kind(F(label)))
+    for label in ("How many years of experience do you have with C#?", "How many years of relevant HR experience do you have?",
+                  "Are you a French citizen?"):
+        assert field_kind(F(label)) not in ("years_experience", "french"), label
+    v = form_values(BANK)
+    pick = lambda opts, kind: (lambda i: opts[i - 1] if i else None)(pick_option([""] + opts, kind, v.get(kind, "")))  # noqa: E731
+    assert pick(["A1 (Beginner)", "B2", "C1 (Advanced)", "C2 (Native)"], "french") == "C2 (Native)"
+    assert pick(["Yes", "No"], "french") == "Yes"
+    assert pick(["Native", "Fluent", "Intermediate"], "english") == "Fluent"  # a C2 never claims 'Native'
+    assert pick(["Yes - Oui", "No - Non"], "eu_national") == "Yes - Oui"
+    assert pick(["0-2", "3-5", "6-10", "10+"], "years_experience") == "0-2"
+    assert pick(["Moins de 2 ans", "2 à 5 ans", "Plus de 5 ans"], "years_experience") == "Moins de 2 ans"
+    assert pick(["I identify as one or more of the classifications of a protected veteran", "I am not a protected veteran",
+                 "I don't wish to answer"], "eeo") == "I don't wish to answer"
+    assert pick(["I'm looking for a 100% remote position", "I'm looking for an onsite role with 2 days remote"], "onsite") == \
+        "I'm looking for an onsite role with 2 days remote"
+    assert pick(["Allemande", "Française", "Italienne"], "nationality") == "Française"
+    # 'Q 3/3 : Quel type de contrat recherchez vous ?' (Parrot): a permanent job for a user looking for one
+    assert field_kind(F("Q 3/3 : Quel type de contrat recherchez vous ?")) == "contract_type"
+    assert pick(["Stage", "CDD", "CDI", "Alternance"], "contract_type") == "CDI"
+    assert pick(["Internship", "Fixed-term", "Permanent full-time"], "contract_type") == "Permanent full-time"
+    assert _office_elsewhere("Are you able to commute into our NYC office a minimum of 2 days per week?", "Paris")
+    assert _office_elsewhere("Are you willing to work on-site from our office at São Paulo?", "Paris")
+    assert not _office_elsewhere("Are you able to come in Paris or Bordeaux offices 4 days per week?", "Paris")
+    assert not _office_elsewhere("We are in office 5 days a week. Does this work for you?", "Paris")
+    assert not _office_elsewhere("This role is based in our Paris or our Lisbon office. Are you able to work from one?", "Paris")
+    assert field_kind({"type": "radio", "tag": "input", "label": "Mr.", "group": "Civility *", "name": "civ"}) == "civility"
+    assert v["applied_before"] == v["public_official"] == v["accommodation"] == ""  # not said: the user's
+    assert form_values(AP)["french"] == form_values(AP)["eeo"] == ""  # a new user: nothing said for them
+
+
+def test_recurring_questions_are_filled_in_a_form_as_whole_groups(tmp_path):
+    """Radios and boxes read as a group (a level list from C2 down to A1 once ended on the lowest level read one radio at a
+    time); an office in another city and the AI and arbitration questions left to the user."""
+    from playwright.sync_api import sync_playwright
+    from jobfinder.apply import drive
+    radios = lambda name, q, opts: f"<fieldset><legend>{q}</legend>" + "".join(  # noqa: E731
+        f'<label><input type=radio name={name} value="{o}" required> {o}</label>' for o in opts) + "</fieldset>"
+    (tmp_path / "offer.html").write_text(f"""<html><head><meta charset="utf-8"></head><body><h1>Apply</h1>
+<form onsubmit="return false;"><label for=fn>First name*</label><input id=fn required>
+<label for=em>Email*</label><input id=em type=email required>
+{radios("fr", "What is your French level? *", ["C2 (Native)", "C1 (Advanced)", "B2 (Upper intermediate)", "A1 (Beginner)"])}
+{radios("eu", "Are you a national of a Member State of the European Union? *", ["Yes", "No"])}
+{radios("off", "We are in office 4 days a week. Does this work for you? *", ["Yes", "No"])}
+{radios("nyc", "Are you able to commute into our NYC office 3 days per week? *", ["Yes", "No"])}
+{radios("ai", "Have you answered all required questions yourself, without using AI-generated responses? *", ["Yes", "No"])}
+<fieldset><legend>Combien d'années d'expérience professionnelle as-tu dans un poste similaire ? *</legend>
+<label><input type=checkbox name=xp value=a> 0-2</label><label><input type=checkbox name=xp value=b> 3-5</label>
+<label><input type=checkbox name=xp value=c> 5+</label></fieldset>
+<label for=vet>Veteran Status</label><select id=vet><option value="">Select...</option><option>I am a protected veteran</option>
+<option>I am not a protected veteran</option><option>I don't wish to answer</option></select>
+<label for=ft>Are you seeking a full-time role? *</label><input id=ft required>
+<button type=submit>Submit application</button></form></body></html>""", encoding="utf-8")
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        page = br.new_page()
+        page.goto((tmp_path / "offer.html").as_uri())
+        page, st = drive(page, _job(values=form_values(BANK)), accounts_path=tmp_path / "accounts.json")
+        got = page.evaluate("""() => { const c = n => [...document.querySelectorAll(`input[name=${n}]:checked`)].map(x => x.value);
+          return {fr: c('fr'), eu: c('eu'), off: c('off'), nyc: c('nyc'), ai: c('ai'), xp: c('xp'),
+                  vet: document.getElementById('vet').value, ft: document.getElementById('ft').value}; }""")
+        br.close()
+    assert got == {"fr": ["C2 (Native)"], "eu": ["Yes"], "off": ["Yes"], "nyc": [], "ai": [], "xp": ["a"],
+                   "vet": "I don't wish to answer", "ft": "Yes"}, (got, st)
+    assert {"french", "eu_national", "onsite", "years_experience", "eeo", "full_time"} <= set(st["filled"]), st
+
+
+def test_open_questions_get_an_ai_draft_from_the_cv_for_the_user_to_check(tmp_path):
+    """27 Nov 2026: 'What are you looking for in a role?', 'What is something you are proud of?' (required, on many
+    forms) were left empty. They get an AI draft from the CV and the letter, named in the result for the user to read
+    and correct; a question the CV does not answer stays empty; a website asking for answers written without AI gets none."""
+    from playwright.sync_api import sync_playwright
+    from jobfinder import claude_forms as cf
+    from jobfinder.apply import drive
+    asked = []
+
+    def ai_draft(questions, ctx):
+        asked.append((questions, ctx))
+        return ["I am looking for an applied machine learning role, as in my internship at Orange." if "looking" in q else ""
+                for q in questions]
+    form = lambda note: f"""<html><head><meta charset="utf-8"></head><body><h1>Apply</h1><p>{note}</p>
+<form onsubmit="return false;"><label for=fn>First name*</label><input id=fn required>
+<label for=em>Email*</label><input id=em type=email required>
+<label for=q1>What are you looking for in a role? *</label><textarea id=q1 required></textarea>
+<label for=q2>What is your favorite movie quote? *</label><input id=q2 required>
+<label for=q3>Additional information</label><textarea id=q3></textarea>
+<button type=submit>Submit application</button></form></body></html>"""
+    (tmp_path / "a.html").write_text(form("We are glad you apply."), encoding="utf-8")
+    (tmp_path / "b.html").write_text(form("Please answer the questions yourself, without using AI."), encoding="utf-8")
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        out = {}
+        for name in ("a", "b"):
+            page = br.new_page()
+            page.goto((tmp_path / f"{name}.html").as_uri())
+            page, st = drive(page, _job(ai_draft=ai_draft, values={**form_values(AP), "position": "ML Engineer"}),
+                             accounts_path=tmp_path / "accounts.json")
+            out[name] = ([page.input_value(f"#q{i}") for i in (1, 2, 3)], st)
+        br.close()
+    (a1, a2, a3), st = out["a"]
+    assert a1.startswith("I am looking for") and a2 == "" and a3 == "", out["a"]
+    assert "ai_draft" in st["filled"] and "AI draft" in st["message"] and "What are you looking for" in st["message"], st
+    assert len(asked) == 1 and asked[0][0] == ["What are you looking for in a role?", "What is your favorite movie quote?"] \
+        and asked[0][1]["title"] == "ML Engineer", asked  # the optional box never drafted
+    assert out["b"][0] == ["", "", ""] and len(asked) == 1  # 'without using AI': no draft, the model never asked
+    # the drafter: the CV and the letter in the prompt, an answer per question, '' when the model gives none
+    seen = []
+    draft = cf.drafter(lambda prompt, schema, system: seen.append(prompt) or schema.model_validate(
+        {"answers": [{"n": 1, "text": "Applied ML."}]}), "CV: Master, Sorbonne Université")
+    assert draft(["Q one?", "Q two?"], {"title": "T", "letter": "L"}) == ["Applied ML.", ""]
+    assert "Sorbonne" in seen[0] and "Q two?" in seen[0] and "never invent" in cf.DRAFT_SYSTEM
+    assert cf.drafter(lambda *a: 1 / 0, "")(["Q?"], {}) == [""]  # no CV text: nothing asked
+
+
+def test_the_details_are_typed_again_when_the_website_rebuilds_its_form_after_reading_the_cv(tmp_path, window):
+    """BPCE, Thales (26 Nov 2026): the CV given first, the website reads it, locks the form meanwhile and shows it again
+    empty: the app reported 'CV attached' and left the name, email and phone empty. They are typed again once it is quiet."""
+    cv = tmp_path / "2bae9305354979c511eb9168.pdf"
+    cv.write_bytes(b"%PDF-1.4 test")
+    fields = ('<label for=fn>Prénom (Obligatoire)</label><input id=fn required><label for=ln>Nom (Obligatoire)</label>'
+              '<input id=ln required><label for=em>Adresse e-mail (Obligatoire)</label><input id=em required>')
+    url = _pages(tmp_path, offer=f"""<html><body><h1>Chargé de clientèle</h1><form onsubmit="location.href='sent.html'; return false;">
+<label for=cv>CV *</label><input id=cv type=file required onchange="reading()"><div id=box>{fields}</div>
+<label><input type=checkbox id=ok required> J'accepte la politique de confidentialité *</label>
+<button type=submit>Envoyer</button></form><script>
+function reading() {{  // the CV read by the website: its form locked, then shown again, empty
+  document.querySelectorAll('#box input').forEach(i => i.disabled = true);
+  setTimeout(() => {{ document.getElementById('box').innerHTML = `{fields}` +  // a field more once the CV is read
+    '<label for=ph>Téléphone</label><input id=ph>'; }}, 3500);
+}}</script></body></html>""")
+    window.open("rf1", url, _job(cv_path=str(cv), allow_terms=True))
+    st = _wait(window, "rf1")
+    assert st["state"] == "filled" and {"first_name", "last_name", "email"} <= set(st["filled"]), st
+    # the steps after it act on the page as it is now (Datadog, 27 Nov 2026: the consent missed, the old marks led elsewhere)
+    assert "consent" in st["filled"], st
+
+
 def test_an_offer_applied_to_by_email_says_where_to_write():
-    from jobfinder.apply import by_email
+    from jobfinder.apply import by_email, email_draft
+    from urllib.parse import parse_qs, unquote, urlparse
+    # the email ready in the user's mail program (27 Nov 2026: 10 offers applied to by email): address, subject, the letter
+    d = email_draft("recrutement@lab.fr", "Stage  Deep Learning (H/F)", "Madame, Monsieur,\nJe vous écris & candidate.")
+    u = urlparse(d["url"])
+    assert u.scheme == "mailto" and unquote(u.path) == "recrutement@lab.fr"
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    assert q == {"subject": "Candidature : Stage Deep Learning (H/F)", "body": "Madame, Monsieur,\nJe vous écris & candidate."}
+    assert email_draft("jobs@x.com", "ML Engineer", "Dear Hiring Manager,\nI am writing…")["subject"] == "Application: ML Engineer"
+    from jobfinder.apply import _open_failed  # (the user's own connection down: said so, never 'the website is gone')
+    assert "not connected to the internet" in _open_failed("Page.goto: net::ERR_INTERNET_DISCONNECTED at https://x.fr")
+    assert "cannot be reached" in _open_failed("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://x.fr")
+    # an offer published as a PDF (a lab's internship, 27 Nov 2026): the address it asks to apply to, read in the document
+    import pymupdf
+    from jobfinder.apply import document_contact
+    doc = pymupdf.open()
+    doc.new_page().insert_text((50, 72), "Stage M2 : apprentissage profond pour l'imagerie. Données traitées : dpo@lab.fr.\n"
+                                         "Candidature : envoyer CV et lettre de motivation à marie.curie@lab.fr avant le 15 janvier.")
+    pdf = doc.tobytes()
+    assert document_contact("https://lab.fr/stage.pdf", get=lambda u: pdf) == "marie.curie@lab.fr"
+    assert document_contact("https://lab.fr/x.pdf", get=lambda u: b"<html>not a pdf</html>") == ""
+    assert document_contact("https://lab.fr/x.pdf", get=lambda u: 1 / 0) == ""  # (unreachable: nothing said)
     scan = {"buttons": [{"tag": "a", "text": "Postuler par mail", "href": "mailto:recrutement@x.fr?subject=Offre 12"},
                         {"tag": "a", "text": "Contact", "href": "mailto:dpo@x.fr"}]}
     assert by_email([(None, scan)]) == "recrutement@x.fr"
@@ -575,6 +821,52 @@ def test_the_scan_refuses_a_cookie_banner_covering_a_list_s_next_page_control(tm
     assert html and "cookies accepted" not in html  # never the banner's 'accept'
     links = crawler._job_links(BeautifulSoup(html, "html.parser"), url, set())
     assert len(links) == 30, links  # the three pages
+
+
+def test_an_offer_in_a_frame_still_loading_is_waited_for(tmp_path):
+    """Carrefour (iCIMS, 27 Nov 2026): the offer and its 'Postuler à cette offre' are in a frame whose document was still
+    loading (a slow script in its head) when the app read the page: only the footer's links, the page taken for 'nothing
+    to do' and an AI reading of it saved for the next offers. A large frame still loading is now waited for."""
+    import functools
+    import http.server
+    import threading
+    import time as _time
+    from playwright.sync_api import sync_playwright
+    from jobfinder.apply import scan_page, settle
+    (tmp_path / "offer.html").write_text('<html><head><meta charset="utf-8"></head><body><a href="/legal">Mentions légales</a>'
+                                         '<iframe src="/frame.html" width=900 height=500></iframe></body></html>', encoding="utf-8")
+    (tmp_path / "frame.html").write_text('<html><head><meta charset="utf-8"><script src="/slow.js"></script></head><body>'
+                                         '<h1>Employé commercial</h1><a href="/apply">Postuler à cette offre</a></body></html>',
+                                         encoding="utf-8")
+
+    class Slow(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/slow.js":
+                _time.sleep(4)  # the frame's document waits for it: no body meanwhile
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.end_headers()
+                self.wfile.write(b"window.x = 1;")
+                return
+            super().do_GET()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Slow, directory=str(tmp_path)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            br = pw.chromium.launch()
+            page = br.new_page()
+            page.goto(f"http://127.0.0.1:{srv.server_address[1]}/offer.html", wait_until="domcontentloaded")
+            settle(page, idle=1000, frames=0)  # (as before: read while the frame is still loading)
+            before = [b["text"] for _, sc in scan_page(page) for b in sc["buttons"]]
+            settle(page, idle=1000)
+            texts = [b["text"] for _, sc in scan_page(page) for b in sc["buttons"]]
+            br.close()
+    finally:
+        srv.shutdown()
+    assert "Postuler à cette offre" not in before and "Postuler à cette offre" in texts, (before, texts)
 
 
 def test_a_form_whose_fields_the_app_does_not_know_is_never_sent(tmp_path, window):
@@ -721,6 +1013,12 @@ def test_the_free_models_read_a_page_when_there_is_no_anthropic_key():
     assert how == "free AI" and [(x.key, x.role) for x in plan.fields] == [(cf.field_key(fields[0]), "first_name")]
     assert "Votre petit nom" in asked[0] and "page_kind" in asked[0]
     assert cf.plan_page("", "z.fr", "u", "t", fields, buttons, free=free)[1] == "saved" and len(asked) == 1
+    # a reading that led nowhere is forgotten: the page is read again at the next visit, then kept again (Crédit Mutuel,
+    # 27 Nov 2026: one free model's 'offer page' for its application form, trusted for each next offer)
+    cf.forget_plan("z.fr", cf.signature(fields, buttons))
+    assert cf.cached_plan("z.fr", cf.signature(fields, buttons)) is None
+    assert cf.plan_page("", "z.fr", "u", "t", fields, buttons, free=free)[1] == "free AI" and len(asked) == 2
+    assert cf.plan_page("", "z.fr", "u", "t", fields, buttons, free=free)[1] == "saved" and len(asked) == 2
 
     def broken(prompt, schema, system):
         raise RuntimeError("no model has a key")
@@ -1271,6 +1569,7 @@ def test_an_application_form_s_questions_and_consent_are_filled_when_allowed(tmp
 <label for=em>E-mail</label><input id=em type=email required>
 <label for=sa>What are your salary expectations for this role? *</label><input id=sa required>
 <label for=cur>Salaire actuel</label><input id=cur>
+<label for=sf>Quelles sont vos prétentions salariales ? *</label><input id=sf required>
 <div class=q><div>Are you based in Paris or ready to relocate? *</div><ul><li><label><input type=radio name=reloc value=y required>Yes</label></li>
 <li><label><input type=radio name=reloc value=n>No</label></li></ul></div>
 <div class=q><div>Are you willing to relocate to Lyon?</div><ul><li><label><input type=radio name=lyon value=y>Yes</label></li>
@@ -1287,13 +1586,15 @@ def test_an_application_form_s_questions_and_consent_are_filled_when_allowed(tmp
         page = br.new_page()
         page.goto((tmp_path / "offer.html").as_uri())
         page, st = drive(page, _job(values=form_values(ap), allow_terms=True), accounts_path=tmp_path / "accounts.json")
-        got = page.evaluate("""() => { const g = id => document.getElementById(id); return {sa: g('sa').value, cur: g('cur').value,
+        got = page.evaluate("""() => { const g = id => document.getElementById(id); return {sa: g('sa').value, sf: g('sf').value, cur: g('cur').value,
             reloc: (document.querySelector('[name=reloc]:checked') || {}).value || null,
             lyon: (document.querySelector('[name=lyon]:checked') || {}).value || null, en: g('en').value, av: g('av').value,
             gdpr: g('gdpr').checked, nl: g('nl').checked, url: location.href}; }""")
         br.close()
     assert st["state"] == "filled", st
-    assert got["sa"].startswith("38 000") and got["cur"] == "" and got["reloc"] == "y" and got["lyon"] is None, got
+    # an English question gets the amount written in English (27 Nov 2026), a French one '38 000 € brut annuel'
+    assert got["sa"] == "38,000 EUR gross per year" and got["cur"] == "" and got["reloc"] == "y" and got["lyon"] is None, got
+    assert got["sf"] == "38 000 € brut annuel", got
     assert got["en"] == "Yes" and got["av"] == "Immédiatement" and got["gdpr"] and not got["nl"], got
     assert "sent.html" not in got["url"]  # never sent
 
@@ -1395,7 +1696,7 @@ def test_current_position_location_and_phone_code_are_filled():
     assert v["current_position"] == "Machine Learning Engineer" and v["phone_code"] == "+33"
     assert field_kind(F("Current position *")) == "current_position" and field_kind(F("Poste actuel *")) == "current_position"
     assert field_kind(F("Location (City)*")) == "city" and field_kind(F("Current Location")) == "city"
-    assert field_kind(F("Company location")) is None and field_kind(F("Nom de l'entreprise actuelle")) is None
+    assert field_kind(F("Company location")) is None and field_kind(F("Nom de l'entreprise actuelle")) == "current_company"
     assert field_kind(F("Indicatif du pays/territoire*")) == "phone_code"
     assert pick_option(["", "Allemagne (+49)", "France (+33)", "Guyane française (+594)"], "phone_code", "+33") == 2
 
@@ -1418,6 +1719,11 @@ def test_combobox_lists_are_chosen_from_their_own_options(tmp_path):
 {combo("country", "Country*", ["Belgium", "France", "Germany"])}
 {combo("q1", "Personal Data*", ["I accept and agree to the privacy policy.", "I do not agree"])}
 {combo("q2", "Are you looking for a 6-month internship?*", ["Yes", "No"])}
+{combo("q3", "GDPR Notice*", ["Acknowledge"])}
+{combo("q4", "I certify that the information provided in this application is true and complete.*", ["No", "Yes, I certify"])}
+{combo("q5", "I consent to receive job alerts and marketing communications*", ["Yes", "No"])}
+{combo("q6", "In what cities are you available to work?*", ["New York", "Paris", "Singapore"])}
+{combo("q7", "Review Valtech Recruitment Privacy Policy*", ["Valtech Recruitment Notice"])}
 <label for=cv>Resume/CV*</label><input id=cv type=file><button type=submit>Submit application</button></form></body></html>""",
                                           encoding="utf-8")
     with sync_playwright() as pw:
@@ -1427,10 +1733,131 @@ def test_combobox_lists_are_chosen_from_their_own_options(tmp_path):
             page = br.new_page()
             page.goto((tmp_path / "offer.html").as_uri())
             page, st = drive(page, _job(allow_terms=allow), accounts_path=tmp_path / "accounts.json")
-            out[allow] = [page.inner_text(f"#{c}-v") for c in ("country", "q1", "q2")]
+            out[allow] = [page.inner_text(f"#{c}-v") for c in ("country", "q1", "q2", "q3", "q4", "q5", "q6", "q7")]
         br.close()
-    assert out[False] == ["France", "", ""], out
-    assert out[True] == ["France", "I accept and agree to the privacy policy.", ""], out
+    # 27 Nov 2026 (Greenhouse, Datadog): an acknowledgement ('GDPR Notice': 'Acknowledge') and an attestation ('I certify…')
+    # are consents too; a marketing list never; 'In what cities are you available to work?': the user's city; a privacy
+    # list with one answer (Valtech: 'Valtech Recruitment Notice'): that one
+    assert out[False] == ["France", "", "", "", "", "", "Paris", ""], out
+    assert out[True] == ["France", "I accept and agree to the privacy policy.", "", "Acknowledge", "Yes, I certify", "", "Paris",
+                         "Valtech Recruitment Notice"], out
+    from jobfinder.apply import _consent_choice
+    assert _consent_choice(["No"]) is None and _consent_choice(["I do not agree"]) is None and _consent_choice(["Yes", "No"]) == 1
+
+
+def test_a_consent_list_after_a_form_rebuilt_by_the_cv_reading_is_still_answered(tmp_path):
+    """Datadog (27 Nov 2026): the CV read by the website, its form rebuilt with one field more; the app typed the details
+    again, then answered the consent lists with the marks of its reading before - they led elsewhere: the consent 'I
+    understand my application will be processed in accordance with Datadog's Candidate Privacy Policy' left empty. The fix
+    (the page read again after typing the details again) was checked on Datadog's live form; this page, simpler than
+    Greenhouse's lists, keeps the case answered."""
+    from playwright.sync_api import sync_playwright
+    from jobfinder.apply import drive
+    cv = tmp_path / "cv.pdf"
+    cv.write_bytes(b"%PDF-1.4 test")
+    fields = ('<label for=fn>First Name*</label><input id=fn required><label for=ln>Last Name*</label><input id=ln required>'
+              '<label for=em>Email*</label><input id=em type=email required>')
+    (tmp_path / "offer.html").write_text(f"""<html><body><h1>Apply</h1><form onsubmit="return false;">
+<label for=cv>Resume/CV*</label><input id=cv type=file required onchange="reading()"><div id=box>{fields}</div>
+<div class=select__container><label id=q-l for=q>I understand my application will be processed in accordance with the
+Candidate Privacy Policy.*</label><input id=q role=combobox aria-labelledby=q-l aria-controls=q-lb required
+onclick="document.getElementById('q-lb').style.display='block'"><span class=select__single-value id=q-v></span>
+<ul id=q-lb role=listbox style="display:none"><li role=option onclick="document.getElementById('q-v').textContent=this.textContent;
+this.parentNode.style.display='none'">Yes</li><li role=option onclick="document.getElementById('q-v').textContent=this.textContent;
+this.parentNode.style.display='none'">No</li></ul></div><button type=submit>Submit application</button></form><script>
+function reading() {{
+  document.querySelectorAll('#box input').forEach(i => i.disabled = true);
+  setTimeout(() => {{ document.getElementById('box').innerHTML = `{fields}` + '<label for=ph>Phone</label><input id=ph>'; }}, 3000);
+}}</script></body></html>""", encoding="utf-8")
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        page = br.new_page()
+        page.goto((tmp_path / "offer.html").as_uri())
+        page, st = drive(page, _job(cv_path=str(cv), allow_terms=True), accounts_path=tmp_path / "accounts.json")
+        chosen, first = page.inner_text("#q-v"), page.input_value("#fn")
+        br.close()
+    assert first == AP["first_name"] and chosen == "Yes", (first, chosen, st)
+
+
+_QUESTIONS_PAGE = """<html><body><h1>Candidature</h1><form onsubmit="location.href='sent.html'; return false;">
+<label for=fn>Prénom *</label><input id=fn required><label for=em>E-mail *</label><input id=em type=email required>
+<fieldset><legend>QNUM What is your German level? *</legend>
+<label><input type=radio name=fr value=b2 required> B2 (Upper intermediate)</label>
+<label><input type=radio name=fr value=c2 required> C2 (Native)</label></fieldset>
+<label for=xp>QNUM Combien d'années d'expérience avez-vous en Java ? *</label><input id=xp required>
+<label for=pv>Quelle est votre mobilité géographique ? *</label><select id=pv required><option value="">Sélectionner</option>
+<option>Paris</option><option>Île-de-France</option><option>France entière</option></select>
+<label for=why>Pourquoi nous rejoindre ? *</label><textarea id=why required></textarea>
+<label><input type=checkbox id=ok required> J'accepte la politique de confidentialité *</label>
+<button type=submit>Envoyer</button></form></body></html>"""
+
+
+def test_the_user_s_answers_to_unknown_questions_are_remembered_and_filled_on_the_next_website(tmp_path, monkeypatch):
+    """27 Nov 2026: questions no rule knows ('What is your German level?', 'Combien d'années d'expérience en Java ?', 'Quel est votre
+    préavis ?') were left to the user on every website. Their answers, given once, are kept on this computer and filled on
+    the next website asking the same (another numbering, a '*'), never a consent, never a long text."""
+    from playwright.sync_api import sync_playwright
+    from jobfinder import apply as ap
+    store = tmp_path / "answers.json"
+    monkeypatch.setattr(ap, "ANSWERS_FILE", store)
+    (tmp_path / "a.html").write_text(_QUESTIONS_PAGE.replace("QNUM", "Q 1/3 :"), encoding="utf-8")
+    (tmp_path / "b.html").write_text(_QUESTIONS_PAGE.replace("QNUM", "Q 2/4 :"), encoding="utf-8")
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        page = br.new_page()
+        page.goto((tmp_path / "a.html").as_uri())
+        # the user answers on the first website (and writes a motivation, ticks the consent)
+        page.check("input[name=fr][value=c2]")
+        page.fill("#xp", "3 ans")
+        page.select_option("#pv", label="Île-de-France")
+        page.fill("#why", "Parce que " + "votre équipe fait de la recherche appliquée. " * 5)
+        page.check("#ok")
+        assert ap.remember_answers(page, "a.fr") == 3
+        kept = json.loads(store.read_text(encoding="utf-8"))
+        assert sorted(v["answer"] for v in kept.values()) == ["3 ans", "C2 (Native)", "Île-de-France"], kept
+        assert not any("confidentialit" in k or "rejoindre" in k for k in kept), kept  # never a consent, a long text
+        # the next website asks the same questions: filled with the user's answers, the rest left to the user
+        page.goto((tmp_path / "b.html").as_uri())
+        page, st = ap.drive(page, _job(), accounts_path=tmp_path / "accounts.json")
+        got = page.evaluate("""() => ({fr: (document.querySelector('input[name=fr]:checked') || {}).value, xp: xp.value,
+                                       pv: pv.options[pv.selectedIndex].text, why: why.value, ok: ok.checked})""")
+        br.close()
+    assert "remembered" in st["filled"], st
+    assert got == {"fr": "c2", "xp": "3 ans", "pv": "Île-de-France", "why": "", "ok": False}, got
+
+
+def test_the_result_names_the_required_questions_still_empty(tmp_path, window, monkeypatch):
+    """27 Nov 2026: 'filled' said nothing of the required questions left empty. The result names them now; Teamtailor's
+    hidden 'Email address without domain' (a trap for robots) is never one of them."""
+    from jobfinder import apply as ap
+    monkeypatch.setattr(ap, "ANSWERS_FILE", tmp_path / "answers.json")
+    url = _pages(tmp_path, offer=_QUESTIONS_PAGE.replace("QNUM", "").replace(
+        "<button type=submit>", "<label for=hp>Email address without domain</label><input id=hp required><button type=submit>"))
+    window.open("sl1", url, _job())
+    st = _wait(window, "sl1")
+    assert st["state"] == "filled" and "Still to answer (5)" in st["message"], st
+    assert "What is your German level?" in st["left"] and "Pourquoi nous rejoindre ?" in st["left"], st
+    assert not any("without domain" in x for x in st["left"]), st
+
+
+def test_continue_keeps_the_answers_the_user_gave_in_the_window(tmp_path, window, monkeypatch):
+    """'Continue' after the user answered in the window: their answers to the questions no rule knows are kept."""
+    from jobfinder import apply as ap
+    store = tmp_path / "answers.json"
+    monkeypatch.setattr(ap, "ANSWERS_FILE", store)
+    # the user's typing, played by the page itself once the app is done
+    page = _QUESTIONS_PAGE.replace("QNUM", "").replace("</form>", """</form><script>setTimeout(() => {
+      document.getElementById('xp').value = '5 ans'; }, 2500)</script>""")
+    url = _pages(tmp_path, offer=page)
+    window.open("ct1", url, _job())
+    _wait(window, "ct1")
+    import time
+    time.sleep(3)
+    window.resume("ct1", _job())
+    st = _wait(window, "ct1")
+    assert any("remembered for the next websites" in x for x in st["steps"]), st
+    kept = json.loads(store.read_text(encoding="utf-8"))
+    assert [v["answer"] for v in kept.values()] == ["5 ans"], kept
 
 
 def test_the_offer_s_letter_pdf_goes_into_the_letter_field_and_the_cv_into_the_cv_field(tmp_path, window):
@@ -1574,7 +2001,8 @@ def test_employee_of_the_company_and_located_in_the_user_s_country():
     assert v["employee"] == "no" and form_values({**AP, "current_employer": "Acme"})["employee"] == ""
     assert field_kind(F("Are you currently an employee at Dataiku?*")) == "employee"
     assert field_kind(F("Are you a candidate from the Bouygues group ?*")) == "employee"
-    assert field_kind(F("Employee ID")) is None and field_kind(F("Nom de l'employeur actuel")) is None
+    assert field_kind(F("Employee ID")) is None and field_kind(F("Nom de l'employeur actuel")) == "current_company"
+    assert form_values(AP)["current_company"] == ""  # (filled only with the company the user gave)
     assert field_kind(F("Are you currently located in France, United Kingdom, Germany?*")) == "relocation"
     assert pick_option(["", "Yes", "No"], "employee", "no") == 2
 
@@ -1883,6 +2311,33 @@ def test_an_offer_whose_address_now_leads_to_the_home_page_is_said_closed(tmp_pa
         srv.shutdown()
 
 
+def test_an_offer_page_answering_not_found_with_a_dead_apply_button_is_said_closed(tmp_path, window):
+    """Eleven Labs on Welcome Kit (27 Nov 2026): the closed offer's page answers HTTP 404 but is still drawn, its 'POSTULER'
+    doing nothing; the app said 'the application did not open'. A page answering 'not found' where nothing opens: closed."""
+    import http.server
+    import threading
+    page = ('<html><body><h1>Product Builder - Prototypage IA F/H/X</h1><p>Missions…</p>'
+            '<a href="#" class="btn-job-apply">POSTULER</a></body></html>').encode()
+
+    class Gone(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(page)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gone)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        window.open("g404", f"http://127.0.0.1:{srv.server_port}/jobs/product-builder", _job())
+        st = _wait(window, "g404")
+        assert st["state"] == "gone" and "HTTP 404" in st["message"], st
+    finally:
+        srv.shutdown()
+
+
 def test_the_application_opens_in_the_app_s_own_browser_beside_the_app(tmp_path, monkeypatch):
     """26 Nov 2026: 'fill' opens the offer in the browser that shows the app (its control port, on this computer only), in
     a tab beside the app's; the window only ever disconnects from it, never closes it."""
@@ -2120,6 +2575,90 @@ and to prevent automated spam submission.<br><img alt="" width="300" height="70"
     window.open("rc1", url, _job(ai_key="sk-ant-test"))
     st = _wait(window, "rc1")
     assert st["state"] == "needs_user" and "robot check" in st["message"] and not asked, st
+
+
+def test_lever_questions_above_their_lists_and_answers_asked_with_boxes(tmp_path, window):
+    """Lever (Theodo, 360learning; 26 Nov 2026: 53 required fields left empty on 11 Lever websites): a list's question in
+    the block above it ('En quelle année vas-tu recevoir ton diplôme ?', 'Dans quelle école as-tu étudié ?'), 'Comment as-tu
+    entendu parler de Theodo ?' asked with boxes (one says 'Réseaux sociaux (Linkedin…)': never the user's LinkedIn), and
+    '…require employer sponsorship?' (an employer named: still the user's question). Never sent."""
+    q = lambda label, field: (f'<li class="application-question custom-question"><div class="application-label"><div class="text">'  # noqa: E731
+                              f'{label}<span class="required">✱</span></div></div><div class="application-field">{field}</div></li>')
+    years = "<select name='cards[a][field0]' required><option value=''>Select...</option>" + \
+        "".join(f"<option>{y}</option>" for y in range(2040, 2000, -1)) + "</select>"
+    schools = "<select name='cards[b][field0]' required><option value=''>Select...</option><option>Autre école</option>" + \
+        "<option>AgroParisTech</option><option>Centrale Lyon</option></select>"
+    boxes = "<ul>" + "".join(f"<li><label><input type=checkbox name='cards[c][field0]' value='{o}'><span>{o}</span></label></li>"
+                             for o in ("Réseaux sociaux (Linkedin, Twitter etc)", "Forums étudiants", "Jobteaser",
+                                       "Le site Theodo", "Autre")) + "</ul>"
+    radios = lambda n: "<ul>" + "".join(f"<li><label><input type=radio name='cards[d][{n}]' value='{o}' required><span>{o}</span>"  # noqa: E731
+                                         f"</label></li>" for o in ("Yes", "No")) + "</ul>"
+    url = _pages(tmp_path, offer=f"""<html><body><form onsubmit="location.href='sent.html'; return false;"><ul>
+<li class="application-question"><div class="application-label"><div class="text">Full name<span>✱</span></div></div>
+<div class="application-field"><input type=text name=name required></div></li>
+<li class="application-question"><div class="application-label"><div class="text">Email<span>✱</span></div></div>
+<div class="application-field"><input type=email name=email required></div></li>
+{q("En quelle année as-tu/vas-tu recevoir ton diplôme ?", years)}{q("Dans quelle école as-tu étudié ?", schools)}
+{q("Comment as-tu entendu parler de Theodo ?", boxes)}
+{q("Will you now or in the future require employer sponsorship or immigration support to work in this country?", radios("field1"))}
+{q("What is your level of English (written and spoken)?", "<textarea name='cards[e][field0]' required></textarea>")}
+{q("What are your salary expectations for this role? Please provide a gross annual range in Euros (EUR)",
+   "<textarea name='cards[e][field1]' required></textarea>")}
+{q("Are you based in Paris or ready to relocate?", "<textarea name='cards[e][field2]' required></textarea>")}
+{q("What location would you prefer to be based at?", "<ul>" + "".join(f"<li><label><input type=radio name='cards[f][field0]' "
+   f"value='{c}' required><span>{c}</span></label></li>" for c in ("Toulouse", "Paris", "Lyon")) + "</ul>")}
+</ul><button type=submit>Submit application</button></form></body></html>""")
+    # BlaBlaCar, Scaleway (27 Nov 2026): the English level, the salary and 'based in Paris?' asked in text boxes, the preferred
+    # place among buttons
+    job = _job()
+    job["values"].update(english="Bilingue (C2)", salary="38000", city="Paris", relocation="yes")
+    window.open("lv1", url, job)
+    st = _wait(window, "lv1")
+    assert st["state"] == "filled", st
+    assert {"full_name", "email", "grad_year", "school", "how_heard", "sponsorship"} <= set(st["filled"]), st
+    assert {"english", "salary", "relocation", "city"} <= set(st["filled"]), st
+    assert "linkedin" not in st["filled"], st  # 'Réseaux sociaux (Linkedin…)' is an answer, not the user's LinkedIn
+
+
+def test_workable_questions_named_by_reference_and_short_facts_asked_in_text_boxes(tmp_path, window):
+    """Workable (Hugging Face, Exotec…; 26 Nov 2026: 45 required fields left empty on 6 websites): a Yes / No group whose
+    question is named by reference ('aria-labelledby'; its own text only 'YES NO'), '* Linkedin' and '* Github profile' asked
+    in text boxes, and a question about 'open-source' work that is no 'how did you hear about us?'. Never sent."""
+    radios = lambda n, q: (f'<span id="{n}_label">{q}</span><fieldset role="radiogroup" aria-labelledby="{n}_label">'  # noqa: E731
+                           + "".join(f'<div role="radio"><label><input type="radio" name="{n}" value="{v}" aria-required="true">'
+                                     f'<span>{t}</span></label></div>' for v, t in (("true", "YES"), ("false", "NO"))) + "</fieldset>")
+    url = _pages(tmp_path, offer=f"""<html><body><form onsubmit="location.href='sent.html'; return false;">
+<label for=fn>* First name</label><input id=fn required><label for=ln>* Last name</label><input id=ln required>
+<label for=em>* Email</label><input id=em type=email required>
+<label for=gh>* Github profile</label><textarea id=gh name=CA_47143 required></textarea>
+<label for=li>* Linkedin</label><textarea id=li name=CA_47383 required></textarea>
+{radios("CA_10628", "Are you eligible to work in the country you are applying?")}
+{radios("QA_1", "Do you have a public track record of open-source contributions, such as merged pull requests?")}
+<button type=submit>Submit application</button></form></body></html>""")
+    window.open("wk1", url, _job())
+    st = _wait(window, "wk1")
+    assert st["state"] == "filled" and {"website", "linkedin", "work_authorization"} <= set(st["filled"]), st
+    assert "how_heard" not in st["filled"], st
+
+
+def test_a_civility_question_inside_a_frame_around_the_whole_form_and_an_availability_list(tmp_path, window):
+    """WeRecruit (NAVER LABS Europe, Alcatel Submarine Networks; 26 Nov 2026): one <fieldset> around the whole form, so the
+    Mrs. / Mr. / Mx question was read as 'Title * Mrs. Mr. Mx Last name * E-mail *…' (the email), and 'Availability *' was
+    not known: both left empty. Never sent."""
+    url = _pages(tmp_path, offer="""<html><body><form onsubmit="location.href='sent.html'; return false;"><fieldset>
+<div class="form-group"><label for="civility"><span>Title <span class="required">*</span></span></label><div>
+<div><input id="c1" type="radio" name="civility" value="1" required><label for="c1">Mrs.</label></div>
+<div><input id="c2" type="radio" name="civility" value="2" required><label for="c2">Mr.</label></div>
+<div><input id="c3" type="radio" name="civility" value="3" required><label for="c3">Mx</label></div></div></div>
+<div class="form-group"><label for="ln">Last name *</label><input id="ln" required></div>
+<div class="form-group"><label for="fn">First name *</label><input id="fn" required></div>
+<div class="form-group"><label for="em">E-mail *</label><input id="em" type="email" required></div>
+<div class="form-group"><span>Availability *</span><div><select name="availability" required><option value="">Select</option>
+<option>Immediately</option><option>1 month</option><option>3 months</option></select></div></div>
+</fieldset><button type=submit>Send</button></form></body></html>""")
+    window.open("wr1", url, _job(values=form_values({**AP, "availability": "immediately"})))
+    st = _wait(window, "wr1")
+    assert st["state"] == "filled" and {"civility", "availability", "email", "first_name", "last_name"} <= set(st["filled"]), st
 
 
 def test_a_step_with_hidden_inputs_is_never_taken_for_a_step_without_field(tmp_path, window):

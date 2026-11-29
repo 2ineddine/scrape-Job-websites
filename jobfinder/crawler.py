@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 from .adapters import (ADAPTERS, FT_HOSTS, JP_HOSTS, NOT_JOB, Page, _Budget, _open_detail, _raw, is_job_path, _jsonld_jobs, _parse_detail, date_order, detect_from_page, detect_from_url,
                        detect_one_hop, embedded_jobs, find_board, guess_board, jobs_from_json, raw_verdict, worth_opening)
 from .classify import classify_location, is_boilerplate_title, location_from_text
-from .sitefilters import filtered_url, with_own_filters
+from .sitefilters import filtered_url, own_date_filter, with_own_filters
 from .dates import _UPDATE_WORDS, _dayfirst, parse_date, text_publication_date
 from .config import HW_KEYWORDS_URL, utcnow
 from .urlclean import JOB_BOARDS, is_job_board
@@ -636,6 +636,8 @@ def crawl_generic(f, url, cfg, known, st):
                         s2 = BeautifulSoup(f.get(fu).text, PARSER)
                         if _job_links(s2, fu, set()) or _jsonld_jobs(s2, fu) or embedded_jobs(s2, fu):
                             f.note(f"website filters used: {', '.join(used)} ({fu[:100]})")
+                            if any(u.startswith("posted within") for u in used):
+                                st.stopped_by_date = True  # the recent offers only: not comparable with its usual size
                             soup, page_url, key = s2, fu, normalize_url(fu)
                             st.announced = None  # the page's total counted the offers before these filters
                             # only a newest-first SORT orders the list: 'posted within 7 days' keeps its own order, and
@@ -673,9 +675,13 @@ def crawl_generic(f, url, cfg, known, st):
             # the page announces far more offers than it shows, with no next page to open: its 'more' / 'next' controls are
             # run by a script, clicked in the browser until the list is complete
             short = bool(st.announced) and len(links) < st.announced * 0.5 and not _next_page(soup, page_url, 1)
-            if not jobs and (len(links) < 3 or retry or short) and n == 1 and not rendered:  # (nearly) empty without JavaScript
-                rendered = True
-                html2, net = render_js(f, page_url, {**cfg, "_more_clicks": 80} if short else cfg)
+            # a page holding next to nothing of what it announces (Crédit Mutuel, 28 Nov 2026: '528 offres', 2 offers in its
+            # page's data and a 'next page' giving none: 15 offers read, 300 the day before when the page had no data and was
+            # rendered): rendered too, its 'more' clicked
+            tiny = bool(st.announced) and st.announced >= 20 and max(len(jobs), len(links)) < min(5, st.announced * 0.1)
+            if (not jobs or tiny) and (len(links) < 3 or retry or short or tiny) and n == 1 and not rendered:
+                rendered = True  # (nearly) empty without JavaScript
+                html2, net = render_js(f, page_url, {**cfg, "_more_clicks": 80} if short or tiny else cfg)
                 if html2:
                     soup2 = BeautifulSoup(html2, PARSER)
                     jobs2 = _jsonld_jobs(soup2, page_url) or embedded_jobs(soup2, page_url) or net
@@ -1600,6 +1606,10 @@ def _crawl_source(f, url, cfg, known, st):
     own = with_own_filters(url, cfg)
     if own != url:
         f.note(f"this website's own filters are applied: {own[len(url):][:80]}")
+        if own_date_filter(url, cfg):
+            # its list holds the recent offers only: never compared with its usual size (28 Nov 2026: Choisir le service
+            # public, 63 offers 'usually about 1418: the website may have changed') nor with the total it used to announce
+            st.stopped_by_date = True
         url = own
     bare = urlunparse(urlparse(url)._replace(query="", fragment=""))
     if hasattr(f, "robots_ok") and not f.robots_ok(url) and bare != url and f.robots_ok(bare):
@@ -1635,6 +1645,9 @@ def _crawl_source(f, url, cfg, known, st):
     found, read, places, dates, listed_out, listed_seen = 0, set(), Counter(), [], 0, 0
     if name in ADAPTERS:
         f.note(f"platform: {name}")
+        # a company's own page read through its platform: the platform's anti-bot challenge is not waited out, the page
+        # itself is read (web._CHALLENGED). An address ON the platform has nothing else: it waits, as before
+        f.fail_fast = not _PLATFORM_HOSTS.search(host)
         try:
             for pg in ADAPTERS[name](f, arg, cfg, known, st):
                 if not found and name == "successfactors" and wrong_reader(st.page_titles, pg.jobs, url):  # found from words in the code
@@ -1657,6 +1670,8 @@ def _crawl_source(f, url, cfg, known, st):
             st.platform = f"{name}->generic"
             if _TRANSIENT.search(f"{type(e).__name__} {e}"):
                 st.platform_error = f"{name} reader: {str(e)[:200]}"
+        finally:
+            f.fail_fast = False
         gate = cfg.get("_gate")
         # a feed holds only the newest offers: when even its oldest one is inside the range, older ones may be on the page
         full = name == "rss" and found >= 10 and len(dates) == found and gate and gate(min(dates), 0.9, "") is not False
@@ -1749,7 +1764,7 @@ def _crawl_source(f, url, cfg, known, st):
     usual = (cfg.get("_usual") or {}).get(normalize_url(url), 0)
     short = usual >= 2 and 2 * (left_out + listed_seen) <= usual and not is_job_board(url) and not st.stopped_by_date
     read_all = left_out and not (st.announced and left_out + listed_seen < 0.5 * st.announced) and not short
-    if left_out and short:
+    if left_out and short and found == 0 and mode == "auto" and cfg.get("_keys") is not None:
         f.note(f"the list gave {left_out + listed_seen} offers, usually {usual}: the AI page reader reads the page")
     if found == 0 and mode == "auto" and cfg.get("_keys") is not None and not read_all:
         from .pagereader import read_page

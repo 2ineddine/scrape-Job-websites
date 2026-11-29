@@ -590,3 +590,71 @@ def test_the_offers_the_user_applied_to_are_kept_with_their_title_company_and_da
         assert j.uid in store.applied_offers(s)
         store.set_applied(s, j, False)  # unticked: removed
         assert [x.title for x in s.query(store.Application)] == ["Data Scientist"]
+
+
+def test_the_slowest_websites_are_read_first_and_each_reading_is_timed_for_the_next_scan(db, monkeypatch):
+    """28 Nov 2026 (the user: 'speed quick'): the reading ends when its last website ends. On 27 Nov, Hellowork's keyword
+    searches and Novartis (17 min each) started late and ended the reading 17 min after the others. The websites slowest at
+    their last reading are read first, the ones never timed next, the quick ones last; every reading is timed for the next
+    scan."""
+    with db() as s:
+        for k in range(7):
+            s.add(store.Source(url=f"https://site{k}.fr/careers", label=f"Site {k}"))
+        for k, secs in ((3, 900), (4, 1000), (0, 5), (5, 6), (6, 8)):  # sites 1 and 2 never timed: as long as the middle one
+            s.add(store.SiteMemory(url=f"https://site{k}.fr/careers", last_secs=secs))
+        s.commit()
+        ids = {x.url: x.id for x in s.query(store.Source)}
+        assert scan.slowest_first(s, list(ids.values())) == [ids[f"https://site{k}.fr/careers"] for k in (4, 3, 1, 2, 6, 5, 0)]
+    seen = []
+
+    def fake_source(sid, cfg, fetcher, prog, t0):
+        seen.append(sid)
+        time.sleep(0.05)
+        with db() as s:
+            src = s.get(store.Source, sid)
+            src.status, src.last_scan, src.platform = "completed", datetime.utcnow(), "generic"
+            s.commit()
+
+    monkeypatch.setattr(scan, "scan_source", fake_source)
+    for name in ("lock_scan", "unlock_scan"):
+        monkeypatch.setattr(scan, name, lambda: None)
+    monkeypatch.setattr(scan, "keep_recent_offers", lambda s: 0)
+    monkeypatch.setattr(store, "scan_owner", lambda: None)
+    scan.run_scan(list(ids.values()), {**CONFIG_DEFAULT, "date_preset": "Last 7 days", "parallel_sites": 1}, PROFILE_DEFAULT,
+                  scan.Progress())
+    assert seen[:2] == [ids["https://site4.fr/careers"], ids["https://site3.fr/careers"]] and seen[-1] == ids["https://site0.fr/careers"]
+    with db() as s:  # every website timed: the next scan knows (a quick reading counts 1 s)
+        assert {m.url: m.last_secs for m in s.query(store.SiteMemory)} == {u: 1 for u in ids}
+
+
+def test_relevant_offers_are_matched_with_the_cv_while_the_next_websites_are_read(db, monkeypatch):
+    """28 Nov 2026 (the user: 'speed quick'): on 27 Nov the CV matching ran 31 min after the whole analysis while the AI had
+    been idle for most of the reading. A relevant offer whose reading is final is matched with the CV as soon as the
+    analysis has nothing else to read; the end of the analysis matches only what is left, never twice."""
+    with db() as s:
+        s.add(store.CVDocument(name="cv", filename="cv.pdf", sha256="x", path="/tmp/cv.pdf", text="Python, vision", status="ok"))
+        for i in range(3):
+            s.add(_job(i))
+        s.commit()
+    matched, closed_at = [], {}
+
+    def fake_match(ws, j, cfg, keys):
+        matched.append((time.time(), j.id))
+        j.match_score = 75
+    monkeypatch.setattr(analysis, "call_json", lambda user, schema, cfg, s, keys=None, system=None: _answer(schema))
+    monkeypatch.setattr(analysis, "match_job", fake_match)
+    feed, prog = scan.Feed(), scan.Progress()
+    with db() as s:
+        feed.put(s.query(store.Job).all())
+
+    def close_later():  # the websites are still being read for 1.5 s: the feed stays open
+        time.sleep(1.5)
+        closed_at["t"] = time.time()
+        feed.close()
+    threading.Thread(target=close_later, daemon=True).start()
+    analysis._pipeline({**run_config(CONFIG_DEFAULT), "auto_models": False, "model": {"provider": "ollama", "name": "x"}},
+                       PROFILE_DEFAULT, {}, prog, rend=None, feed=feed)
+    assert len(matched) == 3 and len({jid for _, jid in matched}) == 3  # each offer matched once
+    assert matched[0][0] < closed_at["t"]  # before the reading ended
+    with db() as s:
+        assert all(j.match_score == 75 for j in s.query(store.Job))

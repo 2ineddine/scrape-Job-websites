@@ -604,6 +604,7 @@ def page_results():
     shell("Results", "Every offer found, with its exact link, its publication date and why it was kept.", "Offers", wide=True)
     df = _rows()
     fill = st.query_params.get("fill")
+    queue_box = st.container()  # the applications asked, filled one after the other (_fill_queue, drawn at the end)
     top = st.container()  # the row's 'fill' link: that offer's card, its application opened and filled at once
     if df.empty:
         st.html('<div class="jf-empty"><div class="jf-big">No offers yet</div>Follow the three steps on the Search page.</div>')
@@ -642,16 +643,84 @@ def page_results():
                                           "(all your applications: the Applications page)")})
     st.download_button("Export CSV", v.drop(columns=["uid", "fill"]).to_csv(index=False), "offers.csv", icon=":material/download:")
     rows = sel.selection.rows if sel and sel.selection else []
-    if rows:
+    pick = v.iloc[rows[0]].uid if rows else None
+    if pick != st.session_state.get("grid_pick"):  # a row chosen in the table: its card, no longer one from the list
+        st.session_state["grid_pick"] = pick
+        st.session_state.pop("card_uid", None)
+    shown = st.session_state.get("card_uid")
+    if shown and shown in set(df.uid):  # 'Show' in the list of the applications
+        with top:
+            job_detail(shown)
+            st.divider()
+        st.caption("Above: the offer shown from the list of your applications. Select a row to open another offer.")
+    elif rows:
         if fill:
             del st.query_params["fill"]  # a row chosen in the table replaces the offer of the link
-        job_detail(v.iloc[rows[0]].uid)
+        job_detail(pick)
     elif fill and fill in set(df.uid):
         with top:
             job_detail(fill, autostart=True)
             st.divider()
     else:
         st.caption("Select a row to open the offer, or use its 'fill' link.")
+    with queue_box:  # drawn last, so an offer just asked on its card is in it; refreshed every 2 s while there are some
+        st.fragment(run_every=2 if apply_form.WINDOW.status else None)(_fill_queue)()
+
+
+QUEUE_STATES = {"queued": ("waiting", "yellow"), "opening": ("filling…", "blue"), "working": ("filling…", "blue"),
+                "filled": ("filled: check and submit", "green"), "nothing": ("open: nothing to fill", ""),
+                "no_form": ("no form found", "yellow"), "needs_user": ("needs you", "red"),
+                "needs_code": ("email code needed", "red"), "needs_link": ("email link needed", "red"),
+                "wrong_password": ("password refused", "red"), "blocked": ("blocked: your turn", "red"),
+                "gone": ("offer closed", ""), "by_email": ("apply by email", "blue"), "error": ("error", "red")}
+
+
+def _fill_queue():
+    """The applications asked in this run of the app, in the order asked (the user's request, 28 Nov 2026: ask the next
+    offer while the first one fills, to go quickly). Each one's state and its card one click away; a waiting one can be
+    taken out of the queue, a finished one cleared from the list (its window stays open)."""
+    items = apply_form.WINDOW.listing()
+    if not items:
+        return
+    with SessionLocal() as s:
+        names = {u: (t, e) for u, t, e in s.query(Job.uid, Job.title, Job.employer).filter(Job.uid.in_([u for u, _ in items]))}
+    busy = [u for u, x in items if x.get("state") in apply_form.BUSY_STATES]
+    ready = sum(x.get("state") not in apply_form.BUSY_STATES and x.get("state") not in ("gone", "error") for _, x in items)
+    with st.container(border=True, key="fill_queue"):
+        h1, h2 = st.columns([4, 1], vertical_alignment="center")
+        h1.html(f'<div class="jf-section">Your applications in the window · {len(busy)} waiting or filling · {ready} '
+                'for you to check</div>')
+        if len(items) > len(busy) and h2.button("Clear the finished", key="q_clear", width="stretch",
+                                                help="Takes the finished ones off this list; their windows stay open"):
+            for u, _ in items:
+                apply_form.WINDOW.forget(u)  # never one waiting or being filled
+            st.rerun()
+        low = apply_form.WINDOW.short_of_memory
+        if low is not None and busy:
+            m1, m2 = st.columns([4, 1], vertical_alignment="center")
+            m1.warning(f"The next offer waits: the computer has {low} MB of memory free and each application keeps its window "
+                       "open. Submit or close the windows you finished: it opens by itself then.", icon=":material/memory:")
+            if m2.button("Open it anyway", key="q_anyway", width="stretch"):
+                apply_form.WINDOW.open_anyway()
+        box = st.container(height=330 if len(items) > 5 else "content", border=False)  # more than 5: it scrolls
+        for n, (uid, x) in enumerate(items, 1):
+            title, employer = names.get(uid, ("(offer no longer in the results)", ""))
+            label, cls = QUEUE_STATES.get(x.get("state"), (x.get("state", ""), ""))
+            a, b, c1, c2 = box.columns([5, 2, 1, 1], vertical_alignment="center")
+            a.html(f'<div class="jf-kv"><b>{n}. {html.escape(title or "")[:90]}</b> {html.escape(employer or "")[:40]}</div>')
+            a.caption((x.get("message") or "")[:170])
+            b.html(chips([(label, cls)]))
+            if c1.button("Show", key=f"q_show_{uid}", width="stretch", help="Its card: what was filled, Continue, the code"):
+                st.session_state["card_uid"] = uid
+                st.rerun()
+            if x.get("state") == "queued":
+                if c2.button("Remove", key=f"q_rm_{uid}", width="stretch", help="Out of the queue: it is not opened"):
+                    apply_form.WINDOW.cancel(uid)
+                    st.rerun()
+            elif uid not in busy and c2.button("Clear", key=f"q_cl_{uid}", width="stretch",
+                                              help="Off this list; its window stays open"):
+                apply_form.WINDOW.forget(uid)
+                st.rerun()
 
 
 def _applied_check(s, j, link):
@@ -734,7 +803,8 @@ FIELD_NAMES = {"first_name": "first name", "last_name": "last name", "full_name"
                "full_time": "full-time role", "onsite": "on-site / hybrid work", "current_company": "current company",
                "applied_before": "applied before", "public_official": "public official", "accommodation": "interview adjustments",
                "eeo": "diversity questions (not answered)", "ai_draft": "answers drafted by AI (check them)",
-               "contract_type": "contract type"}
+               "contract_type": "contract type", "worked_before": "worked there before (from your CV)",
+               "subject": "message subject"}
 
 
 def _apply_letter(s, j):
@@ -806,13 +876,35 @@ def _apply_letter_pdf(uid) -> str:
     return ""
 
 
+def _letter(uid):
+    """(text, where it comes from) of the short message pasted in the offer's form: written in the background once its
+    fill is asked, kept by the application window with the offer's status (read from any page, any rerun)."""
+    stt = apply_form.WINDOW.status.get(uid) or {}
+    return stt.get("letter", ""), stt.get("letter_note", "")
+
+
+def _prepare_letter(uid):
+    """The offer's short message written (the AI) in the window's background pool, while the offers asked before it
+    fill: the user can go on to the next offer at once (a page rerun never stops it)."""
+    with SessionLocal() as s:
+        j = s.query(Job).filter_by(uid=uid).first()
+        text, note = _apply_letter(s, j) if j is not None else ("", "the offer is gone from the results")
+    return {"letter": text, "letter_note": note}
+
+
 def _apply_job(uid, code=""):
     """What the application window needs: the details, the message, the CV, the account email, the user's choices, the
     keys."""
-    text = st.session_state.get(f"apply_letter_{uid}", ("", ""))[0]
+    text = _letter(uid)[0]
     with SessionLocal() as s:
-        title = (s.query(Job.title).filter(Job.uid == uid).scalar() or "")
-    values = {**apply_form.form_values(ap), "position": re.sub(r"\s+", " ", title).strip()[:120]}  # 'Poste recherché'
+        j = s.query(Job).filter(Job.uid == uid).first()
+        title, employer = (j.title or "", j.employer or "") if j is not None else ("", "")
+        cvs = [x for x in s.query(CVDocument).filter_by(enabled=True).all() if x.status == "ok"]
+        cv = next((x for x in cvs if j is not None and x.name == j.best_cv), cvs[0] if cvs else None)
+        cv_text = (cv.text or "")[:30000] if cv else ""
+    values = {**apply_form.form_values(ap), "position": re.sub(r"\s+", " ", title).strip()[:120],  # 'Poste recherché'
+              # 'Have you ever worked at <company> before?': 'no' only when the CV never names it (kept on this computer)
+              "_cv_text": cv_text, "_employer": employer}
     return {"values": values, "letter": text, "email": ap["account_email"] or ap["email"],
             "allow_terms": bool(ap["accept_terms"]), "ai_key": KEYS.get("anthropic", ""), "ai_free": _free_page_reader(),
             "cv_path": _apply_cv(uid), "letter_path": _apply_letter_pdf(uid), "code": code, "ai_draft": _ai_drafter(uid)}
@@ -866,7 +958,7 @@ def _apply_status(uid):
     if stt.get("state") == "by_email" and stt.get("mail"):  # the email ready in the user's mail program, files beside it
         with SessionLocal() as s:
             title = s.query(Job.title).filter(Job.uid == uid).scalar() or ""
-        mail = apply_form.email_draft(stt["mail"], title, st.session_state.get(f"apply_letter_{uid}", ("", ""))[0])
+        mail = apply_form.email_draft(stt["mail"], title, _letter(uid)[0])
         c1, c2, c3 = st.columns(3)
         c1.link_button("Write the email", mail["url"], icon=":material/mail:", width="stretch",
                        help=f"To {stt['mail']}, subject '{mail['subject']}', your letter as its text")
@@ -881,7 +973,7 @@ def _apply_status(uid):
                    + ACCOUNT_STATES.get(acct.get("state"), acct.get("state", "")) + " (password: Search, step 2)")
     if stt.get("steps"):
         st.caption("Steps: " + " → ".join(stt["steps"]))
-    text, note = st.session_state.get(f"apply_letter_{uid}", ("", ""))
+    text, note = _letter(uid)
     if note:
         with st.expander(f"Cover letter pasted in the form: {note}" if text else f"Cover letter: {note}"):
             if text:
@@ -893,8 +985,6 @@ def _start_fill(s, j, target):
     if not (ap["first_name"] and ap["last_name"] and ap["email"]):
         st.warning("Add your first name, last name and email first: Search page, step 2, 'Your details'.")
         return
-    with st.spinner("Preparing the message for this offer…"):
-        st.session_state[f"apply_letter_{j.uid}"] = _apply_letter(s, j)
     if not os.environ.get("JOBFINDER_APP_URL"):  # started without jobfinder.launch: the app's address as this page has it
         try:
             host = st.context.headers.get("Host") or ""
@@ -902,7 +992,12 @@ def _start_fill(s, j, target):
                 apply_form.APP_URL = f"http://{host}"
         except Exception:
             pass
-    apply_form.WINDOW.open(j.uid, target, _apply_job(j.uid))
+    uid = j.uid  # the message is written in the window's queue (a rerun of this page, another offer chosen, never stops it)
+    if not apply_form.WINDOW.open(uid, target, _apply_job(uid), prepare=lambda: _prepare_letter(uid)):
+        st.toast("This offer is already in the queue of the application window", icon=":material/hourglass_top:")
+    elif sum(x.get("state") in apply_form.BUSY_STATES for _, x in apply_form.WINDOW.listing()) > 1:
+        st.toast("Added to the queue: it fills after the ones before it. You can open the next offer now.",
+                 icon=":material/queue:")
 
 
 def _other_browser() -> bool:
@@ -944,6 +1039,7 @@ def _apply_controls(s, j, link, autostart=False):
                    "applications in the same browser, start it with `python -m jobfinder.launch`.")
     if stt:
         if x2.button("Continue", key=f"af{j.uid}", icon=":material/play_arrow:", width="stretch",
+                     disabled=stt.get("state") == "queued",
                      help="After you acted in the window: signed in, solved a captcha, ticked a box, opened the next step"):
             apply_form.WINDOW.resume(j.uid, _apply_job(j.uid))
         st.fragment(run_every=2)(_apply_status)(j.uid)

@@ -257,6 +257,24 @@ def _given_up(host, now=None) -> str:
 def _answered(host):
     with _REFUSED_LOCK:
         _REFUSED.pop(_server(host), None)
+        _CHALLENGED.pop(_server(host), None)
+
+
+# a shared platform's anti-bot challenge (Cloudflare's 429 'cf-mitigated: challenge'): it lasts hours, not minutes (two
+# Workday scans 25 min apart refused from the first request, 26 Nov 2026). A company page read through that platform has
+# its own page to fall back on (Fetcher.fail_fast): it stops asking at once instead of waiting its turn - Novartis waited
+# 16 min through Workday's challenge on 27 Nov 2026 before its own search page gave its offers in 1 min
+_CHALLENGED, CHALLENGE_MEMORY = {}, 1800
+
+
+def _challenged(host, now=None) -> bool:
+    with _REFUSED_LOCK:
+        t = _CHALLENGED.get(_server(host))
+    return bool(t) and (now or time.time()) - t < CHALLENGE_MEMORY
+
+
+_FALLBACK = ("access_restricted: HTTP 429 - the platform's anti-bot protection (a challenge, never bypassed): this "
+             "company's own page is read instead")
 
 
 def _server(host: str) -> str:
@@ -329,6 +347,7 @@ class Fetcher:
         self.s.headers.update({"User-Agent": UA, "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"})
         self.robots = {}
         self.dead, self.down, self.strikes = {}, {}, {}  # page -> (when, why); server -> since when; server -> failures in a row
+        self.fail_fast = False  # set by the crawler while a company page's platform is read: a challenge is not waited out
 
     def _gone(self, method, url):
         """The reason not to ask this page now ('' = ask it)."""
@@ -401,6 +420,8 @@ class Fetcher:
         wd = bool(_SHARED_SERVERS.search(urlparse(url).hostname or ""))
         if wd and _given_up(urlparse(url).hostname):
             raise AccessError(_given_up(urlparse(url).hostname))
+        if wd and self.fail_fast and _challenged(urlparse(url).hostname):
+            raise AccessError(_FALLBACK)  # challenged a moment ago: not asked again, the company's page is read
         for attempt in range((max(self.cfg["retries"], WORKDAY_RETRIES) if wd else self.cfg["retries"]) + 1):
             cur = url
             try:
@@ -435,6 +456,13 @@ class Fetcher:
                     if gave_up:
                         self.note(gave_up.replace("access_restricted: HTTP 429 - ", ""))
                         raise AccessError(gave_up)
+                    if (r.headers.get("cf-mitigated") or "").lower() == "challenge":
+                        with _REFUSED_LOCK:
+                            _CHALLENGED[_server(urlparse(cur).hostname)] = time.time()
+                        if self.fail_fast:
+                            self.note(f"{_server(urlparse(cur).hostname)}'s anti-bot protection challenges the app: this "
+                                      "company's own page is read instead of waiting")
+                            raise AccessError(_FALLBACK)
                 if r.status_code == 429 and attempt < tries:
                     wait = _busy(urlparse(cur).hostname, r.headers.get("Retry-After"), attempt)
                     how = ("its anti-bot protection holds the app's requests (HTTP 429 challenge)"

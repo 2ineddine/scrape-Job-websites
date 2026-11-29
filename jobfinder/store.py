@@ -45,6 +45,7 @@ class SiteMemory(Base):  # kept between sessions: what is normal for a website
     last_scan = Column(DateTime)
     last_preset = Column(String, default="")  # list sizes are compared only for the same date range
     last_platform = Column(String, default="")  # how it was read last time ('workday' behind a company's own page)
+    last_secs = Column(Integer, default=0)  # how long its last reading took: the slowest are read first (scan.slowest_first)
 
 
 class SeenOffer(Base):  # kept between sessions: an offer cannot be younger than the day it was first seen
@@ -240,7 +241,8 @@ def init_db():
             conn.exec_driver_sql("ALTER TABLE ai_cache ADD COLUMN kind VARCHAR DEFAULT ''")
         have = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(site_memory)")}
         for name, kind in (("last_status", "VARCHAR DEFAULT ''"), ("last_listed", "INTEGER DEFAULT 0"), ("last_scan", "DATETIME"),
-                           ("last_preset", "VARCHAR DEFAULT ''"), ("last_platform", "VARCHAR DEFAULT ''")):
+                           ("last_preset", "VARCHAR DEFAULT ''"), ("last_platform", "VARCHAR DEFAULT ''"),
+                           ("last_secs", "INTEGER DEFAULT 0")):
             if name not in have:
                 conn.exec_driver_sql(f"ALTER TABLE site_memory ADD COLUMN {name} {kind}")
 

@@ -284,7 +284,7 @@ def _site(tmp_path, captcha=False, stuck=False):
     return (tmp_path / "offer.html").as_uri()
 
 
-def _wait(w, uid, busy=("opening", "working"), timeout=60):
+def _wait(w, uid, busy=("queued", "opening", "working"), timeout=60):
     import time
     end = time.time() + timeout
     while time.time() < end and w.status.get(uid, {}).get("state") in busy:
@@ -2340,7 +2340,7 @@ def test_an_offer_page_answering_not_found_with_a_dead_apply_button_is_said_clos
 
 def test_the_application_opens_in_the_app_s_own_browser_beside_the_app(tmp_path, monkeypatch):
     """26 Nov 2026: 'fill' opens the offer in the browser that shows the app (its control port, on this computer only), in
-    a tab beside the app's; the window only ever disconnects from it, never closes it."""
+    a window of its own beside the app's (28 Nov); the window only ever disconnects from it, never closes it."""
     pytest.importorskip("playwright.sync_api")
     import socket
     from playwright.sync_api import sync_playwright
@@ -2366,6 +2366,12 @@ def test_the_application_opens_in_the_app_s_own_browser_beside_the_app(tmp_path,
             urls = [p.url for c in b.contexts for p in c.pages]
             assert len(b.contexts) == 1 and any(u.endswith("app.html") for u in urls) and \
                 any(u.endswith(("offer.html", "login.html", "signup.html", "form.html")) for u in urls), urls
+            # 28 Nov 2026: the offer in a window of its own (a tab opened behind the app's is never drawn: its clicks wait)
+            cdp = b.new_browser_cdp_session()
+            win = {t["url"].rsplit("/", 1)[-1]: cdp.send("Browser.getWindowForTarget", {"targetId": t["targetId"]})["windowId"]
+                   for t in cdp.send("Target.getTargets")["targetInfos"] if t["type"] == "page"}
+            offer_win = next(v for k, v in win.items() if k in ("offer.html", "login.html", "signup.html", "form.html"))
+            assert offer_win != win["app.html"], win
             b.close()  # disconnects only
         assert A._cdp_up()
     finally:
@@ -2670,3 +2676,210 @@ def test_a_step_with_hidden_inputs_is_never_taken_for_a_step_without_field(tmp_p
     window.open("hi1", url, _job())
     st = _wait(window, "hi1")
     assert window.pages["hi1"].url.endswith("offer.html") and not any("without any field" in x for x in st["steps"]), st
+
+
+QFORM = """<html><head><title>Candidature</title></head><body><h1>Postuler</h1><form>
+<label for=fn>Prénom *</label><input id=fn>
+<label for=ln>Nom *</label><input id=ln>
+<label>Adresse e-mail <input type=email name=email></label>
+<label for=lm>Lettre de motivation</label><textarea id=lm></textarea>
+<button type=submit>Envoyer</button></form></body></html>"""
+
+
+def test_the_window_s_queue_puts_the_user_s_actions_first_and_waits_for_memory(tmp_path, monkeypatch):
+    """The user's request (28 Nov 2026): 'Open and fill' on an offer, then on the next ones while the first fills. The
+    queue alone (no browser): the offers in the order asked, never twice; the user's own actions (Continue) before the
+    offers still waiting; a waiting offer taken out, a finished one cleared; a new offer waits while the computer is short
+    of memory and other applications' tabs are open, until the user says to go on."""
+    import threading
+    from concurrent.futures import Future
+    from jobfinder import apply as A
+    w = A.ApplyWindow(tmp_path / "p", headless=True, accounts_path=tmp_path / "acc.json")
+    monkeypatch.setattr(w, "_start", lambda: None)  # no worker: the queue alone
+    assert w.open("o1", "https://a.example/1", _job()) and w.open("o2", "https://b.example/2", _job())
+    assert not w.open("o1", "https://a.example/1", _job())  # asked twice: once in the queue
+    assert [u for u, _ in w.listing()] == ["o1", "o2"]
+    assert w.status["o2"]["state"] == "queued" and "1 application before it" in w.status["o2"]["message"], w.status
+    w._set("o0", state="needs_user")  # an offer opened before: its Continue goes before the offers waiting
+    w.resume("o0", _job())
+    w.resume("o2", _job())  # not opened yet: nothing to go on from
+    assert w._next()[:2] == ("resume", "o0") and w.status["o2"]["state"] == "queued"
+    assert "2 applications before it" in w.status["o2"]["message"], w.status["o2"]
+    w.current = None  # what the worker does once an item is done
+    assert w.cancel("o2") and "o2" not in w.status and not w.cancel("o2")
+    assert w._next()[:2] == ("open", "o1")
+    assert not w.forget("o1")  # being filled
+    w.current = None
+    assert w.forget("o1") and "o1" not in w.status
+    # the message written in the background failed (no AI credit): the offer is filled without one, and it is said
+    f = Future()
+    f.set_exception(RuntimeError("quota reached"))
+    assert w._letter("o9", _job(letter=""), f)["letter"] == "" and "quota reached" in w.status["o9"]["letter_note"]
+    # short of memory: the next offer waits while other applications' tabs are open, until the user says to go on
+    monkeypatch.setattr(A, "free_memory_mb", lambda: 120)
+    monkeypatch.setattr(w, "_tabs_open", lambda: 2)
+    w.open("o3", "https://c.example/3", _job())
+    got = []
+    t = threading.Thread(target=lambda: got.append(w._next()), daemon=True)
+    t.start()
+    t.join(1.0)
+    assert t.is_alive() and w.short_of_memory == 120 and "120 MB free" in w.status["o3"]["message"], w.status["o3"]
+    w.open_anyway()
+    t.join(5)
+    assert got and got[0][:2] == ("open", "o3") and w.short_of_memory is None
+
+
+def test_offers_asked_while_another_fills_are_filled_in_order_each_message_written_meanwhile(tmp_path, window):
+    """The user's request (28 Nov 2026): the second offer asked while the first one still fills is never lost: filled
+    right after it. Each one's short message is written by the AI in the background (2 at a time) while the offer before
+    it fills, and pasted in its own form; the first one's page loads while its own message is written."""
+    import threading
+    import time
+    urls = {}
+    for n in ("a", "b"):
+        (tmp_path / n).mkdir()
+        (tmp_path / n / "offer.html").write_text(QFORM, encoding="utf-8")
+        urls[n] = (tmp_path / n / "offer.html").as_uri()
+    started, gate = {}, threading.Event()
+
+    def prep(name, wait=False):
+        def run():
+            started[name] = time.time()
+            if wait:
+                gate.wait(30)
+            return {"letter": f"Madame, Monsieur,\nMessage pour l'offre {name}.", "letter_note": "written for the test"}
+        return run
+    assert window.open("a", urls["a"], _job(letter=""), prepare=prep("a", wait=True))
+    assert window.open("b", urls["b"], _job(letter=""), prepare=prep("b"))
+    assert not window.open("b", urls["b"], _job(letter=""), prepare=prep("b"))
+    assert window.status["b"]["state"] == "queued" and "1 application before it" in window.status["b"]["message"]
+    end = time.time() + 40
+    while time.time() < end and "writing its short message" not in window.status["a"].get("message", ""):
+        time.sleep(0.1)
+    assert "writing its short message" in window.status["a"]["message"], window.status["a"]  # its page open already
+    assert "b" in started and window.status["b"]["state"] == "queued"  # b's message written while a is not done
+    assert "its message is ready" in window.status["b"]["message"], window.status["b"]
+    gate.set()
+    st_a, st_b = _wait(window, "a"), _wait(window, "b")
+    assert st_a["state"] == "filled" and "cover_letter" in st_a["filled"], st_a
+    assert st_b["state"] == "filled" and "cover_letter" in st_b["filled"], st_b
+    assert [u for k, u in window.done if k == "open"] == ["a", "b"]
+    # both asked with no message: the cover letter box was filled with the one written in the background
+    assert st_a["letter"].endswith("l'offre a.") and st_b["letter"].endswith("l'offre b.")
+    assert st_b["letter_note"] == "written for the test"
+
+
+def test_worked_here_before_start_able_in_person_and_a_message_subject_are_answered():
+    """28 Nov 2026, from the 27 Nov fill check's questions left empty: 'Have you ever worked at MongoDB before?' is 'no'
+    only when the user's CV never names that company (or the offer's employer for 'worked for us?'), the user's to answer
+    otherwise; 'Are you able to start your internship in January?' is yes for someone available now; 'Are you open to
+    working in-person in one of our offices?' takes the on-site answer; a form's 'Objet' gets 'Candidature : <offer>'."""
+    from jobfinder.apply import _fold, _subject, _worked_before, field_kind, form_values, pick_option
+    cv = "Machine Learning Engineer intern, Exemple SA (2024-2025). Data science intern, Thales (2023). Sanofi (2022)."
+    v = {"_cv_text": cv, "_employer": "MongoDB", "position": "ML Engineer"}
+    ask = lambda q, tag="select": field_kind({"tag": tag, "type": "", "label": q, "aria": "", "placeholder": "", "name": "",
+                                              "elid": "", "near": "", "group": ""})
+    for q, want in (("Have you ever worked at MongoDB before? *", "no"),
+                    ("Have you ever worked for Thales or any of its subsidiaries?", ""),  # in the CV: the user's
+                    ("Avez-vous déjà travaillé chez Datadog ?", "no"),
+                    ("Have you worked for us before?", "no"),  # the offer's employer, not in the CV
+                    ("Have you ever worked at a startup before?", ""),  # no company asked about
+                    ("Avez-vous déjà travaillé à la Société Générale ?", "no"),
+                    ("Are you a former employee of Sanofi?", "")):  # in the CV
+        assert ask(q) == "worked_before" and _worked_before(_fold(q), v) == want, q
+    assert _worked_before(_fold("Have you ever worked at MongoDB before?"), {"_employer": "MongoDB"}) == ""  # no CV known
+    assert pick_option(["Select...", "Yes", "No"], "worked_before", "no") == 2
+    vals = form_values({"first_name": "A", "availability": "immediately", "onsite": "yes"})
+    q = "Are you able to start your internship in January, 2027?"
+    assert ask(q) == "availability" and pick_option(["Select...", "Yes", "No"], "availability", vals["availability"]) == 1
+    assert pick_option(["Select...", "Yes", "No"], "availability", "Sous 3 mois") is None  # not available now: the user's
+    q = "Are you open to working in-person in one of our offices 25% of the time?"
+    assert ask(q) == "onsite" and pick_option(["Select...", "Yes", "No"], "onsite", "yes") == 1
+    assert ask("Objet (obligatoire)", "input") == "subject" and _subject(_fold("Objet (obligatoire)"), v) == "Candidature : ML Engineer"
+    assert ask("Subject*", "input") == "subject" and _subject(_fold("Subject*"), v) == "Application: ML Engineer"
+    assert ask("Subject of your thesis", "input") != "subject"
+
+
+def test_a_lever_custom_question_is_read_from_its_block_label(tmp_path, window):
+    """28 Nov 2026 (27 Nov fill check: 'cards[…][field0]' left empty on 8 Lever forms): a Lever custom question is no
+    <label> but its block's '.application-label' ('En quelle année as-tu/vas-tu recevoir ton diplôme ?' above a list of
+    years, too long beside its 50 options to be read as the words near it): the list takes the graduation year."""
+    years = "".join(f"<option value='{y}'>{y}</option>" for y in range(2040, 1984, -1))
+    url = _pages(tmp_path, offer=f"""<html><body><h1>Postuler</h1><form>
+<ul><li class="application-question"><div class="application-label"><div class="text">Nom complet<span class="required">✱</span></div></div>
+<div class="application-field"><input name="name" type="text" required></div></li>
+<li class="application-question"><div class="application-label"><div class="text">E-mail<span class="required">✱</span></div></div>
+<div class="application-field"><input name="email" type="email" required></div></li>
+<li class="application-question custom-question"><div><div class="application-label full-width dropdown"><div class="text">En quelle
+année as-tu/vas-tu recevoir ton diplôme ?<span class="required">✱</span></div></div><div class="application-field full-width
+required-field"><div class="application-dropdown"><select name="cards[8134f2ed][field0]" required><option value="">Année</option>
+{years}</select></div></div></div></li></ul><button type=submit>Envoyer la candidature</button></form></body></html>""")
+    window.open("lv1", url, _job())
+    st = _wait(window, "lv1")
+    assert st["state"] == "filled" and "grad_year" in st["filled"] and "full_name" in st["filled"], st
+
+
+def test_a_one_answer_question_drawn_as_boxes_gets_the_box_of_the_user_s_answer(tmp_path, window):
+    """28 Nov 2026 (Lemonway on Recruitee, 27 Nov: every option left): 'When would you be available to join us?' and an
+    English level asked with boxes get the one box saying the user's answer; the right to work asked that way stays the
+    user's ('I have a permit to work in France (titre de séjour)' is no French citizen's answer)."""
+    def boxes(name, q, opts):
+        return (f"<fieldset><legend>{q} *</legend>" + "".join(
+            f"<label><input type=checkbox name='{name}' value='{k}'> {o}</label>" for k, o in enumerate(opts)) + "</fieldset>")
+    url = _pages(tmp_path, offer="""<html><body><h1>Postuler</h1><form>
+<label for=fn>Prénom *</label><input id=fn required><label for=ln>Nom *</label><input id=ln required>
+<label for=em>Email *</label><input id=em type=email required>""" +
+        boxes("q1", "When would you be available to join us ?", ["Right away", "In less than 3 months",
+                                                                 "I have a 3 month notice period", "In more than 3 months"]) +
+        boxes("q2", "What is your English level?", ["C2 - native equivalent", "C1 - expert", "B2 - advanced", "B1 - intermediate"]) +
+        boxes("q3", "Legal authorisation to work", ["I have an EEUU nationality", "I have a permit to work in France (titre de séjour)",
+                                                    "I would need to request authorisation to work in France"]) +
+        "<button type=submit>Envoyer</button></form></body></html>")
+    window.open("bx1", url, _job(values=form_values({**AP, "availability": "immediately", "english_level": "C2"})))
+    st = _wait(window, "bx1")
+    assert st["state"] == "filled" and {"availability", "english"} <= set(st["filled"]), st
+    assert "work_authorization" not in st["filled"], st
+
+
+def test_a_right_to_work_asked_for_another_country_is_left_to_the_user():
+    """28 Nov 2026 (Aircall on Greenhouse): 'Do you currently have the right to work in the UK?' got 'Yes' from the user's
+    right to work in France. A right to work or a visa asked for another country is the user's to answer; an EU country is
+    the same as France for an EU national; 'to work with us' names no country."""
+    from jobfinder.apply import _fold, _other_country
+    eu, other = {"eu_national": "yes"}, {}
+    for q in ("Do you currently have the right to work in the UK?*", "Are you legally authorized to work in the United States?",
+              "Do you need a visa to work in the US?", "Do you have a valid work permit for Switzerland?"):
+        assert _other_country(_fold(q), eu), q
+    for q in ("Do you have the right to work in France?", "Êtes-vous autorisé(e) à travailler en France ?",
+              "Will you require visa sponsorship?", "Are you eligible to work with us?"):
+        assert not _other_country(_fold(q), eu), q
+    assert not _other_country(_fold("Are you authorised to work in Germany?"), eu)
+    assert _other_country(_fold("Are you authorised to work in Germany?"), other)
+
+
+def test_a_question_drawn_after_the_form_looked_ready_is_answered_once_quiet(tmp_path):
+    """28 Nov 2026 (Neurones: its degree list left empty twice while two applications were filled at once on a slow
+    connection, filled every time alone): once the page is quiet, a REQUIRED question the app has an answer for and finds
+    empty is answered; an answer already there is kept; a question not required is left to the main fill."""
+    pw_api = pytest.importorskip("playwright.sync_api")
+    from jobfinder import apply as A
+    (tmp_path / "f.html").write_text("""<html><head><meta charset="utf-8"></head><body><form>
+<label for=fn>Prénom *</label><input id=fn required value="Jean">
+<fieldset><legend>Niveau d'études *</legend>""" + "".join(
+        f"<label><input type=radio name=lvl value={k} required> {t}</label>"
+        for k, t in enumerate(["&lt; bac", "bac", "bac +2/3", "bac +4/5", "autres"])) + """</fieldset>
+<label for=c>Pays *</label><select id=c required><option value="">Choisir</option><option>Belgique</option><option>France</option></select>
+<label for=em>Email</label><input id=em type=email></form></body></html>""", encoding="utf-8")
+    with pw_api.sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            page = br.new_page()
+            page.goto((tmp_path / "f.html").as_uri())
+            done, scans = A._late(page, A.form_values(AP), "", {})
+            assert {"degree", "country"} <= set(done), done
+            assert page.locator("input[name=lvl][value='3']").is_checked()  # 'bac +4/5' for a Master
+            assert page.locator("#c").input_value() == "France"
+            assert page.locator("#fn").input_value() == "Jean" and page.locator("#em").input_value() == ""
+            assert scans  # the page as it is now, for the steps after
+        finally:
+            br.close()

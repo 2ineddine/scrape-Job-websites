@@ -35,8 +35,36 @@ OWN_FILTERS = {"capgemini.com": ("country_code=fr-fr,FRA", ""), "njoyn.com": ("C
                "recrute.carrefour.fr": ("", "order=desc&sort=post_date_extern"), "wavestone.com": ("", "sort=desc")}
 
 
+# Date filters these websites keep in their address's PATH: host -> (the list's path, the filter's segment, [(days, value)]).
+# Choisir le service public (28 Nov 2026): its list is not sorted by date - 69 pages read for 'Last 24 hours' (8 min, every
+# offer too old but 1); with 'Dernières 48 heures', 2 pages. The app's own date check still runs on every offer.
+PATH_DATE_FILTERS = {"choisirleservicepublic.gouv.fr": ("/nos-offres/", "date-de-publication/{}/",
+                                                        [(2, "dernieres_48_heures"), (7, "7_derniers_jours"),
+                                                         (14, "14_derniers_jours")])}
+
+
+def _with_path_date(url, cfg):
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    rule = next((v for k, v in PATH_DATE_FILTERS.items() if host == k or host.endswith("." + k)), None)
+    days = window_days(cfg)
+    if not rule or days is None or not p.path.startswith(rule[0]) or rule[1].split("/")[0] in p.path:
+        return url
+    value = next((v for d, v in rule[2] if days <= d), None)  # the narrowest period holding the whole range
+    if not value:
+        return url
+    path = re.sub(r"/page/\d+/?$", "/", p.path.rstrip("/") + "/")
+    return urlunparse(p._replace(path=path + rule[1].format(value)))
+
+
+def own_date_filter(url, cfg) -> bool:
+    """This website's own date filter goes into its address (PATH_DATE_FILTERS): its list then holds the recent offers only."""
+    return _with_path_date(url, cfg) != url
+
+
 def with_own_filters(url, cfg):
-    """The URL with this website's France and date filters, when it is one of OWN_FILTERS."""
+    """The URL with this website's France and date filters, when it is one of OWN_FILTERS (or of PATH_DATE_FILTERS)."""
+    url = _with_path_date(url, cfg)
     host = (urlparse(url).hostname or "").lower()
     france, newest = next((v for k, v in OWN_FILTERS.items() if host == k or host.endswith("." + k)), ("", ""))
     wants_france = norm(cfg.get("site_filter_location") or "") in ("france", "fr")

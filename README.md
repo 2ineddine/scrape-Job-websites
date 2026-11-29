@@ -111,8 +111,20 @@ form's cover-letter box gets a **short message written for that offer (5 lines a
 
 The full cover letter is written on the offer's card as a **PDF** (shown there, downloadable, editable as text: the PDF
 is made again; dated from your town, taken from your address), and attached by **fill** when a form has a letter file
-field. The applications open in the **same browser as the app**, each in a tab beside it, when the app is started with
+field. The applications open in the **same browser as the app**, each in a window of its own beside it, when the app is started with
 `python -m jobfinder.launch`; shown in Firefox, the app says the applications open in its own browser (Chromium).
+
+**Several offers in a row**: *Open and fill* returns at once, so you can go on to the next offer straight away. The
+offers are filled one after the other in the order you asked; while one fills, the next one's short message is already
+being written. *Your applications in the window*, at the top of the Results page, lists them all, with their state
+(waiting, filling, filled, needs you) and a *Show* button for each one's card. A waiting one can be removed, and a
+finished one cleared from the list (its window stays open). Your own actions (*Continue*, a code, a link) go before the
+offers still waiting. A new offer waits while the computer is short of memory (each application keeps its window
+open); it opens by itself once you close the windows you finished, or at once with *Open it anyway*.
+Each offer opens in a **window of its own**, behind the one you use, and fills at full speed whatever you look at:
+measured on a GNOME (Wayland) desktop, a window behind the app's or minimized fills as fast as one in front, while a
+tab opened in the background is never drawn by the browser. Four offers asked one after the other: all filled in under
+a minute, the clicks answering in a few milliseconds.
 
 - **Gets to the form by itself**: the offer's *Postuler / Apply* button (in a frame or behind a menu too), Workday's
   *Apply Manually* and *Sign in with email*, sign-ins that ask the email first, pages still being built by their scripts.
@@ -151,8 +163,11 @@ field. The applications open in the **same browser as the app**, each in a tab b
   French level, on-site / hybrid work in your city ('We are in the office 4 days a week: does this work for you?'; an
   office in another city is left to you), EU nationality, years of experience (asked in general only, never 'with C#'),
   full-time (and the contract type: CDI), current company, applied before, public official, interview adjustments,
-  and 'I don't wish to answer' to
-  voluntary diversity questions. Built from the custom questions of 319 real forms (Greenhouse, Lever, Ashby, Workable).
+  'in-person in one of our offices', 'able to start in January?' (yes when you are available now), and 'I don't wish
+  to answer' to voluntary diversity questions. 'Have you ever worked at MongoDB before?' is answered *No* only when your
+  CV never names that company (checked on your computer, never sent anywhere), and left to you otherwise; a form's
+  'Objet' gets 'Candidature : <the offer>'. A right to work or a visa asked for another country ('the right to work in
+  the UK?') is left to you: your answer is about France (and the EU, for an EU national). Built from the custom questions of 319 real forms (Greenhouse, Lever, Ashby, Workable).
   Never answered by the app: an arbitration agreement, or a question about using AI to apply.
 - **Drafts the open questions** ('What are you looking for in a role?') with AI from your CV and the offer's letter, for
   you to read and correct: only with the AI models allowed to receive your CV, at most 4 a form, never on a website
@@ -192,7 +207,12 @@ flowchart LR
 ```
 
 - **Date first.** An offer older than your range is never opened, and never sent to the AI.
-- **Each website's offers go to the AI as soon as it is read**, while the next websites are read.
+- **Each website's offers go to the AI as soon as it is read**, while the next websites are read, and **each relevant
+  offer is matched with your CV as soon as the AI has nothing else to read** (no 30-minute CV matching after the scan).
+- **Quick**: the websites slowest at the last scan are read first (each reading is timed), so a long one never ends the
+  scan alone; a website's own date filter is used even when it sits in its address (Choisir le service public: 69 pages
+  read for *Last 24 hours*, 2 with its *Dernières 48 heures*); a company page read through a job platform whose anti-bot
+  protection challenges the app reads its own page at once (Novartis waited 16 minutes for Workday before).
 - **Nothing is dropped silently.** Every excluded offer keeps its reason, in the *Excluded* view.
 
 ### Where the offers go — one real scan
@@ -262,7 +282,7 @@ stateDiagram-v2
 - **Light on memory** (a 7.5 GB PC, the browser and editor open): at most 2 browsers read websites at once, the AI
   browser reader included, plus 1 for job pages, started afresh every 40 pages. In the 26 Nov 2026 test a full scan
   used 1 to 1.7 GB, more for a moment on very heavy pages.
-- **406 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
+- **417 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
 
 ## Responsible use
 

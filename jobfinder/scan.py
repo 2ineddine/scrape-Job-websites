@@ -664,6 +664,18 @@ def workday_sites(s, source_ids) -> set:
     return out
 
 
+def slowest_first(s, source_ids) -> list:
+    """The order the websites are read in: the slowest at their last reading first, the ones never timed next (as long as
+    the middle one), the quick ones last. The reading ends when its last website ends: on 27 Nov 2026 Hellowork's keyword
+    searches and Novartis (17 min each) started late and ended the reading 17 min after the others; started first, they
+    run beside all the others."""
+    urls = {x.id: x.url for x in s.query(Source.id, Source.url).filter(Source.id.in_(list(source_ids)))}
+    secs = {m.url: m.last_secs for m in s.query(SiteMemory.url, SiteMemory.last_secs).filter(SiteMemory.last_secs > 0)}
+    known = sorted(secs.values())
+    middle = known[len(known) // 2] if known else 0
+    return sorted(source_ids, key=lambda i: -secs.get(urls.get(i, ""), middle))  # stable: the given order otherwise
+
+
 def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
     """Crawl every page of every source and apply the date / France / title filters to each website as soon as it is read.
     then(prog, feed): the AI analysis. It starts with the scan and receives each website's remaining offers through `feed`
@@ -728,13 +740,17 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
     # the filters run in their own thread (about 1 s per website, 60 ms per offer): the readers go on to the next website
     filters = ThreadPoolExecutor(max_workers=1, thread_name_prefix="filters")
 
+    took = {}  # each website's reading, in seconds: kept for the next scan's order (slowest_first)
+
     def one(sid):  # websites are read in parallel (the polite delay is per host); each one has its own HTTP session
         if prog.cancel.is_set() or time.time() - t0 > cfg["max_duration"]:
             return
+        s0 = time.time()
         try:
             scan_source(sid, cfg, Fetcher(cfg, prog.say), prog, t0)
         except Exception as e:  # pragma: no cover - scan_source records its own errors
             prog.say(f"website {sid} crashed: {e}")
+        took[sid] = time.time() - s0
         prog.inc("sources_done")
         filters.submit(hand_over_safe, [sid])
 
@@ -776,6 +792,7 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         filters.submit(hand_over_safe, before)
     with SessionLocal() as s:  # Workday's websites: one at a time, in their own lane (see workday_sites)
         wd_ids = workday_sites(s, source_ids)
+        source_ids = slowest_first(s, source_ids)
 
     def both(ex, wx, fn, ids):
         lane = wx.map(fn, [i for i in ids if i in wd_ids])  # started first, read while the others are
@@ -802,6 +819,11 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
             with SessionLocal() as s:
                 for src in s.query(Source).filter(Source.id.in_(source_ids)):
                     src.health = health_note(s, src, cfg["date_preset"])
+                    if src.id in took and src.status != "partially_completed":  # (a reading cut short says nothing)
+                        s.flush()
+                        mem = s.get(SiteMemory, src.url)
+                        if mem is not None:
+                            mem.last_secs = max(1, round(took[src.id]))
                 s.commit()
         except Exception as e:  # pragma: no cover - the notes never stop the last filters
             prog.say(f"website notes not saved: {e}")

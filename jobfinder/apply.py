@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import queue
 import re
 import secrets
 import string
@@ -24,6 +23,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -78,6 +78,8 @@ def form_values(ap: dict) -> dict:
         "current_position": ap.get("current_position", ""),
         "phone_code": "+33" if re.search(r"france", ap.get("country") or "France", re.I) else "",
         "phone_type": "Mobile" if ap.get("phone") else "",  # Workday's 'Phone Device Type': Mobile / Landline
+        "worked_before": "",  # answered from the user's CV when the app gives it (_cv_text): _worked_before
+        "subject": "",  # 'Candidature : <the offer>' once the offer's title is known (values['position'])
         # 'are you an employee of <the company> / a candidate from its group?': no employer in the settings, so no
         "employee": "" if (ap.get("current_employer") or "").strip() else "no",
         "relocation": "yes" if (ap.get("city") or (m[2].strip() if m else "")) else "",  # only where it names the city
@@ -127,7 +129,9 @@ _RULES = [
                      # 'À partir de quelle date êtes-vous disponible ?', 'Quand serais-tu disponible pour commencer ?' (27 Nov)
                      r"(?:quand|quelle date|a partir de quand).{0,40}disponible|disponible (?:a partir|des le|pour commencer)|"
                      # 'When is the earliest you would want to start working with us?'
-                     r"earliest.{0,40}start|start working with us|quand (?:pourriez|pouvez|pourrais|peux).(?:vous|tu) commencer"),
+                     r"earliest.{0,40}start|start working with us|quand (?:pourriez|pouvez|pourrais|peux).(?:vous|tu) commencer|"
+                     # 'Are you able to start your internship in January?' (Mirakl, 27 Nov 2026): yes when available now
+                     r"(?:able|available|ready) to (?:start|begin|commence)"),
     ("english", r"anglais|english"),
     # 'What is your French level?', 'Do you speak fluent French?' (never a French citizen, a French bank, a French company)
     ("french", r"(?:\bfrench\b|\bfrancais\b|langue francaise)(?!\s*(?:citizen|national|nationality|passport|bank|company|"
@@ -145,7 +149,9 @@ _RULES = [
                   r"(?:full.?time|temps plein) (?:role|position|job|poste|emploi)\s*\?"),
     # 'We are in office 5 days a week. Does this work for you?', 'This role is hybrid…' (an office elsewhere: the user's)
     ("onsite", r"(?:in|at|from) (?:the|our) office|office.{0,30}\b(?:days?|jours?)\b|\bon.?site\b|\bhybrid|presentiel|"
-               r"sur site|\d (?:days?|jours?) (?:a|per|par) (?:week|semaine)|office.based|in.office"),
+               r"sur site|\d (?:days?|jours?) (?:a|per|par) (?:week|semaine)|office.based|in.office|"
+               # 'Are you open to working in-person in one of our offices 25% of the time?' (Anthropic, 27 Nov 2026)
+               r"\bin.person\b|(?:in|from|at) one of our offices"),
     ("current_company", r"current (?:company|employer|organi[sz]ation)|(?:entreprise|societe|employeur) actuel"),
     # 'Quel type de contrat recherchez-vous ?' (Parrot, 27 Nov 2026): a permanent job when the user looks for one
     ("contract_type", r"type de contrat|types? of contract|contract type|kind of contract|contrat (?:recherche|souhaite|vise)"),
@@ -155,6 +161,11 @@ _RULES = [
     ("public_official", r"public official|politically exposed|politiquement expose"),
     ("accommodation", r"reasonable accom|accommodations?\b.{0,30}(?:interview|application|process)|"
                       r"amenagements? (?:raisonnables?|pour l.entretien|du processus)"),
+    # 'Have you ever worked at MongoDB before?' (27 Nov 2026): no, unless the user's CV names that company (_worked_before)
+    ("worked_before", r"(?:have|did) you (?:ever |previously |already )?(?:worked|been employed|been an? (?:employee|intern|"
+                      r"contractor)) (?:at|for|with|by|in)\b|(?:avez|as).(?:vous|tu) (?:deja |precedemment )?(?:travaille|ete "
+                      r"(?:salarie|employe|stagiaire)) (?:chez|pour|a|au sein)|\bformer (?:employee|intern)\b|"
+                      r"ancien(?:ne)? (?:salarie|collaborat|employe|stagiaire)"),
     ("employee", r"(?:currently |already |presently )?(?:an? )?(?:employee|staff member) (?:at|of|with)\b|"
                  r"candidate from the .{1,40} group|internal candidate|candidat(?:e)? interne|(?:etes|es).vous (?:deja |actuellement )?"
                  r"(?:salarie|collaborat|employe)"),
@@ -168,6 +179,9 @@ _RULES = [
     ("current_position", r"current (?:position|job title|job|role|title|occupation)|poste actuel|fonction actuelle|^\W*headline\b|"
                          r"emploi actuel|dernier poste|last (?:position|job title)|(?:votre |your )?titre actuel"),
     ("phone_code", r"indicatif|country code|code pays|code du pays|dial(?:ling)? code|phone prefix|prefixe"),
+    # a message's subject (a form sent as an email, 27 Nov 2026: 'Objet (obligatoire)'): 'Candidature : <the offer>'
+    ("subject", r"^\W*(?:objet|subject)(?: (?:du message|de (?:votre|la) (?:demande|candidature)|of (?:your|the) "
+                r"(?:message|email|application)))?\W*(?:\(?(?:obligatoire|required)\)?)?\W*$"),
     ("position", r"poste (?:recherche|souhaite|vise|convoite)|intitule du poste|position (?:applied|sought|desired)|"
                  r"desired (?:position|role|job)|job (?:applied|you are applying)|poste pour lequel"),
     ("cover_letter", r"cover letter|lettre de motivation|\bmotivations?\b|message (?:to|au|pour le) recrut|"
@@ -365,7 +379,7 @@ def pick_option(options: list[str], kind: str, value: str) -> int | None:
     if kind == "nationality" and re.match(r"franc|french", want):
         return next((i for i, o in enumerate(opts) if i and re.match(r"(?:francais|francaise|french|france)\b", o)), None)
     if kind in ("work_authorization", "sponsorship", "relocation", "employee", "eu_national", "full_time", "applied_before",
-                "public_official", "accommodation"):
+                "public_official", "accommodation", "worked_before"):
         rx = _YES if want == "yes" else _NO
         hit = next((i for i, o in enumerate(options) if rx.match(o)), None)
         if hit is None and kind == "work_authorization" and want == "yes":
@@ -391,6 +405,8 @@ def pick_option(options: list[str], kind: str, value: str) -> int | None:
                for o in opts):
             return pick_option(options, "english", value)
         return next((i for i, o in enumerate(opts) if i and re.match(r"(?:anglais|english)\b", o)), None)
+    if kind == "availability" and want == "immediatement" and any(_YES.match(o) for o in options[1:]):
+        return next(i for i, o in enumerate(options) if i and _YES.match(o))  # 'able to start in January?': yes, available now
     if kind == "availability":
         # (a notice period asked as a list: 'Aucun' / 'None' / 'Pas de préavis' is available now)
         rx = {"immediatement": r"immediat|des que possible|asap|now|tout de suite|right away|^0\b|^aucun|^none\b|^no notice|"
@@ -464,6 +480,12 @@ _COLLECT = r"""() => {
     if (!label && el.closest('label')) label = textOf(el.closest('label'));
     const lb = el.getAttribute('aria-labelledby');
     if (!label && lb) label = lb.split(/\s+/).map(i => textOf(document.getElementById(i))).join(' ');
+    if (!label && type !== 'radio' && type !== 'checkbox') {  // Lever's custom questions (28 Nov 2026: 'cards[…][field0]'
+      // left empty on 8 websites): the question is its block's label, not a <label> ('En quelle année … diplôme ?')
+      const q = el.closest('li.application-question');
+      const t = q && q.querySelector('.application-label .text, .application-label');
+      if (t) label = textOf(t).replace(/[✱*]/g, '').trim();
+    }
     let near = '';
     if (!label) {  // the words around it, without its own (a list's options: Lever's question sits above its select)
       const own = el.tagName === 'SELECT' ? textOf(el) : '';
@@ -1078,11 +1100,83 @@ def still_to_answer(page) -> list[str]:
     return out
 
 
+_BOX_KINDS = ("how_heard", "years_experience", "eeo", "availability", "english", "french", "onsite", "full_time",
+              "contract_type", "degree")
 _RADIO_KINDS = ("work_authorization", "sponsorship", "civility", "relocation", "english", "availability", "salary", "employee",
+                "worked_before",
                 "how_heard", "degree", "phone_type", "city", "french", "eu_national", "years_experience", "full_time", "onsite",
                 "applied_before", "public_official", "accommodation", "eeo", "nationality", "contract_type")
 _YES_NO_TEXT = ("work_authorization", "sponsorship", "relocation", "eu_national", "full_time", "onsite", "applied_before",
-                "public_official", "accommodation")
+                "public_official", "accommodation", "worked_before")
+
+
+# countries a right to work or a visa may be asked for, besides France. An EU / EEA national may work in the first ones
+_EU_EEA = (r"germany|allemagne|deutschland|spain|espagne|italy|italie|netherlands|pays.bas|holland|belgium|belgique|ireland|"
+           r"irlande|portugal|poland|pologne|sweden|suede|denmark|danemark|finland|finlande|austria|autriche|luxembourg|"
+           r"greece|grece|czech|tcheque|hungary|hongrie|romania|roumanie|bulgaria|bulgarie|croatia|croatie|slovakia|"
+           r"slovaquie|slovenia|slovenie|estonia|estonie|latvia|lettonie|lithuania|lituanie|malta|malte|cyprus|chypre|"
+           r"norway|norvege|iceland|islande|liechtenstein|the eu\b|european union|union europeenne|\beea\b|\bee[ae]\b")
+_ELSEWHERE = (r"\b(?:the )?(?:uk|u\.k\.|united kingdom|royaume.uni|great britain|grande.bretagne|britain|england|angleterre|"
+              r"scotland|ecosse|u\.s\.a?\.?|usa|united states|etats.unis|america|amerique|canada|australia|australie|"
+              r"new zealand|singapore|singapour|india|inde|brazil|bresil|switzerland|suisse|japan|japon|china|chine|"
+              r"israel|dubai|uae|emirates|mexico|mexique|morocco|maroc|tunisia|tunisie|algeria|algerie|lebanon|liban|"
+              r"qatar|saudi|hong kong|south africa|afrique du sud|sao paulo|brasil)\b|\bin the us\b|\bthe us\b")
+
+
+def _other_country(asked: str, values: dict) -> bool:
+    """A right to work or a visa asked for another country than France: the user's answer (their own is about France).
+    An EU / EEA country is the same for an EU national."""
+    if re.search(_ELSEWHERE, asked):
+        return True
+    return bool(re.search(_EU_EEA, asked)) and values.get("eu_national") != "yes"
+
+
+_ARTICLE = {"la", "le", "l", "les"}  # 'travaillé à la Société Générale': the name follows
+_NOT_A_COMPANY = {"a", "an", "un", "une", "des", "another", "any", "such", "similar", "other", "same", "startup", "start"}
+_US = {"us", "nous", "ici", "here"}
+_OURS = {"our", "this", "the", "notre", "cette", "votre", "your"}
+_FIRM = {"company", "organization", "organisation", "entreprise", "societe", "groupe", "group", "firm", "team", "business"}
+_NAME_STOP = {"before", "previously", "in", "or", "and", "any", "its", "as", "en", "ou", "et", "auparavant", "par", "dans",
+              "group", "groupe", "company", "entreprise", "inc", "sas", "sa", "ltd", "llc", "including", "y", "compris"}
+
+
+def _worked_before(asked: str, values: dict) -> str:
+    """'Have you ever worked at MongoDB before?': 'no' when the user's CV (values['_cv_text'], given by the app) never names
+    that company - the one the question names, or the offer's employer for 'worked for us / this company'. The company in
+    the CV, no CV known, or no company asked about ('worked at a startup?'): '' (the user's to answer)."""
+    cv = " " + re.sub(r"[^a-z0-9]+", " ", _fold(values.get("_cv_text") or "")) + " "
+    if not cv.strip():
+        return ""
+    m = re.search(r"\b(?:at|for|with|by|of|chez|pour|au sein d\w*)\s+([a-z0-9][\w&.' -]{0,60})", asked) or \
+        re.search(r"\ba\s+([a-z0-9][\w&.' -]{0,60})", asked)  # (French 'à', only when nothing else names it)
+    words = [w for w in re.split(r"[^a-z0-9&]+", m.group(1)) if w] if m else []
+    while words and words[0] in _ARTICLE:
+        words = words[1:]
+    if not words or words[0] in _NOT_A_COMPANY:
+        return ""
+    if words[0] in _US or (words[0] in _OURS and len(words) > 1 and words[1] in _FIRM):
+        names = [re.sub(r"[^a-z0-9]+", " ", _fold(values.get("_employer") or "")).strip()]
+    elif words[0] in _OURS:
+        return ""
+    else:
+        name = []
+        for w in words:
+            if w in _NAME_STOP:
+                break
+            name.append(w)
+        names = [" ".join(name)]
+    names = [n for n in names if len(n) >= 2]
+    if not names:
+        return ""
+    return "" if any(f" {n} " in cv or f" {n.split()[0]} " in cv for n in names) else "no"
+
+
+def _subject(asked: str, values: dict) -> str:
+    """A message's subject: 'Candidature : <the offer>' ('Application: …' on an English form)."""
+    title = (values.get("position") or "").strip()
+    if not title:
+        return ""
+    return f"Application: {title}" if re.match(r"\W*subject", asked) else f"Candidature : {title}"
 
 
 _PLACE = r"[A-ZÀ-Þ][\wÀ-ÿ'-]*"
@@ -1194,6 +1288,12 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
             value = ""  # only a list, the first language: never a second one, nor the language to write to the user in
         if kind == "salary" and re.search(r"actuel|current|dernier|last|previous|present|brut actuel", asked):
             value = ""  # the salary they have now: never the expectation
+        if kind in ("work_authorization", "sponsorship") and value and _other_country(asked, values):
+            value = ""  # 'the right to work in the UK?' (Aircall, 28 Nov 2026): the user's answer is about France
+        if kind == "worked_before":
+            value = _worked_before(asked, values)
+        if kind == "subject":
+            value = _subject(asked, values)
         if kind == "availability" and re.search(r"deplacement|travel|week.?end|horaire|shift|astreinte|interview|entretien",
                                                 asked):
             value = ""  # available to travel, for shifts, for an interview: never the start date
@@ -1237,7 +1337,10 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
                 # consents, newsletters, terms: always the user's. 'How did you hear about us?' asked with boxes (Theodo,
                 # 27 Nov 2026: required): the one box saying the user's answer ('Le site Theodo')
                 # (and the years of experience asked with boxes: Theodo's '0-2', '3-5'…: the one box)
-                if kind in ("how_heard", "years_experience", "eeo") and not f["checked"] and _group_choice(f, fields, kind, value):
+                # 28 Nov 2026: Recruitee draws a one-answer question as boxes ('When would you be available to join us?':
+                # 'Right away' / 'In less than 3 months'…; an English level list): the box saying the user's answer. Never
+                # the legal status (right to work, nationality): a box 'permit to work (titre de séjour)' is not a citizen's
+                if kind in _BOX_KINDS and not f["checked"] and _group_choice(f, fields, kind, value):
                     el.check(force=True, timeout=3000)
                     done.append(kind)
                 continue
@@ -1828,6 +1931,11 @@ _FINAL_SEND = re.compile(r"(?:envoyer|soumettre|valider|finaliser|confirmer|tran
                          r"postuler maintenant et envoyer|bewerbung (?:absenden|senden)", re.I)
 
 
+# the two waits shortened on 28 Nov 2026 (a click that opened its page in the same tab; a CV nothing reads): switches to
+# measure them against the full waits
+FAST_CLICK, FAST_CV = True, True
+
+
 def _click(frame, b: dict, page):
     """Click a button or link; follow the tab it opens, if any. -> the page now shown. When something covers the button:
     the website's own click layer (Workday) takes a real click at its place; a banner or a scrolling box gets the click
@@ -1860,13 +1968,15 @@ def _click(frame, b: dict, page):
         except Exception:
             pass
     try:
-        for _ in range(6):  # a new tab opens within a moment, or not at all
+        for n in range(6):  # a new tab opens within a moment, or not at all
             new = [p for p in ctx.pages if p not in before and not p.is_closed()]
             # a tab showing a document (a privacy policy PDF the website opens beside) is not the application
             new = [p for p in new if not _DOC.search(p.url or "")]
             if new:
                 page = new[-1]
                 break
+            if FAST_CLICK and n and not blank and page.url.split("#")[0] != url0.split("#")[0]:
+                break  # the click opened its page in this tab: no tab opens beside (28 Nov 2026: 1.5 s saved per click)
             page.wait_for_timeout(300)
         else:
             # a link to another page whose click opened nothing (a new tab the browser held back as a popup, Cornerstone
@@ -1917,6 +2027,60 @@ def _refill(page, values: dict, letter: str, roles: dict, rounds: int = 2) -> li
         for fr, sc in scans:
             done += fill_frame(fr, values, letter, sc, roles)
     return done
+
+
+def _late(page, values: dict, letter: str, roles: dict):
+    """A question drawn after the form looked ready (Neurones on 28 Nov 2026: its degree list left empty twice while two
+    applications were filled at once on a slow connection, filled every time alone): once the page is quiet, a required
+    field the app has an answer for and finds empty gets it - only those fields, never a list already answered.
+    -> (kinds filled, the page's reading now)."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=3000)
+    except Exception:
+        pass
+    scans = _still_scan(page)
+    done = []
+    for fr, sc in scans:
+        fields = sc["fields"]
+
+        def empty(f):
+            if not f.get("required") or f["type"] in ("file", "hidden", "password", "checkbox") or f.get("role") == "combobox":
+                return False
+            k = field_kind(f)
+            if not k or k == "cover_letter" or not values.get(k):
+                return False
+            if f["type"] == "radio":
+                return k in _RADIO_KINDS and bool(f.get("name")) and not any(
+                    g["checked"] for g in fields if g["type"] == "radio" and g.get("name") == f.get("name"))
+            if f["tag"] == "select":
+                return f["chosenIndex"] <= 0 or bool(_PLACEHOLDER.search(_fold(f["chosen"])))
+            return not (f["value"] or "").strip()
+        todo = [f for f in fields if empty(f)]
+        if not todo:
+            continue
+        groups = {f.get("name") for f in todo if f["type"] == "radio"}
+        part = [f for f in fields if f in todo or (f["type"] == "radio" and f.get("name") in groups)]
+        try:
+            done += fill_frame(fr, values, letter, {**sc, "fields": part}, roles)
+        except Exception:
+            continue
+    return done, scans
+
+
+_FORM_STATE = ("() => { const all = [...document.querySelectorAll('input:not([type=hidden]), textarea, select')];"
+               " return [all.length, all.filter(e => e.disabled || e.readOnly).length,"
+               " document.querySelectorAll('[aria-busy=true]').length]; }")
+
+
+def _form_state(scans) -> list:
+    """Each frame's fields: how many, how many locked, parts marked busy (a form a website locks while it reads the CV)."""
+    out = []
+    for fr, _ in scans:
+        try:
+            out.append(fr.evaluate(_FORM_STATE))
+        except Exception:
+            out.append(None)  # a frame gone: it changed
+    return out
 
 
 def _still_scan(page, tries=6, pause=700) -> list[tuple]:
@@ -2662,12 +2826,26 @@ def _drive(page, job, note, accounts_path, max_steps):
                 values["email"] = acct["email"]  # the account this form makes (or signs in with) is the app's
             filled = []
             if job.get("cv_path") and (not job.get("dry_run") or job.get("dry_cv")) and not job.get("_cv_done"):
-                if attach_cv(scans, job["cv_path"], note, cv_filename(job["values"])):
-                    job["_cv_done"] = True
-                    filled.append("cv")
-                    page.wait_for_timeout(2500)  # a website reading the CV fills some fields itself
-                    scans = _still_scan(page)
-                    frame, scan = _main(scans)
+                asked = []  # what the page requests once the CV is attached: a website reading it sends it to be read
+                listen = lambda r: asked.append(r.url)  # noqa: E731
+                page.on("request", listen)
+                try:
+                    was = _form_state(scans)
+                    if attach_cv(scans, job["cv_path"], note, cv_filename(job["values"])):
+                        job["_cv_done"] = True
+                        filled.append("cv")
+                        page.wait_for_timeout(800)
+                        if asked or _form_state(scans) != was or not FAST_CV:
+                            # a website reading the CV (it sent it, or it locked / changed its form: BPCE, Thales) fills
+                            # some fields itself: 2.5 s in all, as always. Nothing asked, nothing changed: 1.7 s saved.
+                            page.wait_for_timeout(1700)
+                        scans = _still_scan(page)
+                        frame, scan = _main(scans)
+                finally:
+                    try:
+                        page.remove_listener("request", listen)
+                    except Exception:
+                        pass
             if job.get("letter_path") and (not job.get("dry_run") or job.get("dry_cv")) and not job.get("_letter_done") \
                     and attach_letter(scans, job["letter_path"], note, cv_filename(job["values"]).replace("CV", "Lettre", 1)):
                 job["_letter_done"] = True
@@ -2676,10 +2854,11 @@ def _drive(page, job, note, accounts_path, max_steps):
                 filled += fill_frame(fr, values, job.get("letter", ""), sc, roles)
             if "cv" in filled:
                 filled += _refill(page, values, job.get("letter", ""), roles)
-                # its readings marked the fields anew: the steps below act on the page as it is now, never on the marks of
-                # the reading before (Datadog, 27 Nov 2026: the consent lists then missed - the old marks led elsewhere)
-                scans = _still_scan(page)
-                frame, scan = _main(scans)
+            # a question drawn late; and its readings marked the fields anew: the steps below act on the page as it is now,
+            # never on the marks of the reading before (Datadog, 27 Nov 2026: the consent lists then missed)
+            late, scans = _late(page, values, job.get("letter", ""), roles)
+            filled += late
+            frame, scan = _main(scans)
             if job.get("allow_terms"):  # its required consent box (data processing, privacy policy): the user allowed it
                 for fr, sc in scans:
                     radios = [f for f in sc["fields"] if f["type"] == "radio" and _AGREE.match(f.get("label") or "")
@@ -3111,7 +3290,11 @@ def start_app_browser(executable: str, url: str = "", profile_dir=PROFILE_DIR, p
     Path(profile_dir).mkdir(parents=True, exist_ok=True)
     subprocess.Popen([executable, f"--user-data-dir={profile_dir}", f"--remote-debugging-port={port}",
                       "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
-                      "--start-maximized", *extra_args] + ([url] if url else []),
+                      "--start-maximized",
+                      # an application filled in a tab the user left (the app's tab, the offer before it) keeps its
+                      # timers and its speed: the flags Playwright gives its own browsers
+                      "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                      "--disable-backgrounding-occluded-windows", *extra_args] + ([url] if url else []),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     for _ in range(60):
         if _cdp_up(port):
@@ -3120,43 +3303,226 @@ def start_app_browser(executable: str, url: str = "", profile_dir=PROFILE_DIR, p
     return False
 
 
+MIN_FREE_MB = int(os.environ.get("JOBFINDER_MIN_FREE_MB", "500"))  # below it, the next offer waits for memory
+BUSY_STATES = ("queued", "opening", "working")  # an offer waiting in the queue or being filled
+
+
+def free_memory_mb():
+    """The memory this computer can still give, in MB (MemAvailable), None where it is unknown (not Linux)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 class ApplyWindow:
-    """One browser window for applications, owned by one worker thread. status[uid]: what happened to each offer.
-    Shown (not in tests): the app's own browser, shared with the app's pages (start_app_browser), each offer in a tab."""
+    """One browser window for applications, owned by one worker thread. status[uid]: what happened to each offer, in the
+    order the offers were asked. Shown (not in tests): the app's own browser, shared with the app's pages
+    (start_app_browser), each offer in a window of its own, opened behind the user's (_own_window).
+
+    A queue (the user's request, 28 Nov 2026: ask the next offer while the first one fills, to go quickly): 'Open and
+    fill' returns at once; the offers are filled one after the other in the order asked; each one's short message is
+    written by the AI in the background (`prepare`) while the offers before it fill; the user's own actions (Continue, a
+    code, a link) go before the offers still waiting; a new offer waits while the computer is short of memory (every
+    offer keeps its window open for the user to check and submit)."""
 
     def __init__(self, profile_dir=PROFILE_DIR, headless=False, accounts_path=None):  # headless, accounts_path: tests
-        self.profile_dir, self.headless, self.q, self.status = str(profile_dir), headless, queue.Queue(), {}
+        self.profile_dir, self.headless, self.status = str(profile_dir), headless, {}
         self.accounts_path, self.browser, self.browser_args = accounts_path, None, ()  # browser_args: tests
         self.lock, self.thread, self.pages = threading.Lock(), None, {}
+        self.todo, self.wake = deque(), threading.Condition()  # what the worker has still to do, in order
+        self.current, self.done, self.short_of_memory, self._anyway, self._prep = None, [], None, False, None
 
     def _set(self, uid, **kw):
         with self.lock:
             self.status[uid] = {**self.status.get(uid, {}), **kw}
 
-    def open(self, uid, url, job: dict):
-        self._set(uid, state="opening", message="Opening the offer in the application window…", filled=[])
+    def listing(self) -> list:
+        """[(uid, its status)], in the order the offers were asked: the app's list of the applications."""
+        with self.lock:
+            return [(u, dict(x)) for u, x in self.status.items()]
+
+    def waiting(self, uid) -> bool:
+        """The offer waits in the queue or is being filled now."""
+        with self.wake:
+            return self.current == uid or any(it[0] == "open" and it[1] == uid for it in self.todo)
+
+    def open(self, uid, url, job: dict, prepare=None) -> bool:
+        """The offer opened in a new tab and filled, after the offers asked before it. prepare: () -> what the job still
+        needs ({'letter', 'letter_note'}: its short message, written by the AI), started now in the background.
+        -> False when the offer already waits in the queue or is being filled (nothing more is done)."""
+        with self.wake:
+            if self.waiting(uid):
+                return False
+            fut = self._prepare(prepare)
+            with self.lock:  # asked again: a fresh status at the end of the list (its message kept until rewritten)
+                keep = {k: v for k, v in self.status.pop(uid, {}).items() if k in ("letter", "letter_note")}
+                self.status[uid] = {**keep, "state": "queued", "message": "In the queue…", "filled": []}
+            self.todo.append(("open", uid, url, job, fut))
+            self._number()
+            self.wake.notify_all()
         self._start()
-        self.q.put(("open", uid, url, job))
+        return True
 
     def open_link(self, uid, link: str, job: dict):
         """A link from the website's email (activate the account, set its password), pasted by the user: opened in the
         offer's tab, where the app goes on (a password page gets the password made for the website)."""
-        self._set(uid, state="working", message="Opening the link from the email in the window…")
-        self._start()
-        self.q.put(("link", uid, link, job))
+        self._set(uid, state="working", message="Opening the link from the email in the window" + self._after())
+        self._put(("link", uid, link, job, None))
 
     def resume(self, uid, job: dict):
         """'Continue' after the user acted in the window (signed in, solved a captcha, ticked a box, next step)."""
-        self._set(uid, state="working", message="Going on from the page shown in the window…")
-        self._start()
-        self.q.put(("resume", uid, None, job))
+        with self.wake:
+            if any(it[0] == "open" and it[1] == uid for it in self.todo):
+                return  # not opened yet: nothing to go on from
+        self._set(uid, state="working", message="Going on from the page shown in the window" + self._after())
+        self._put(("resume", uid, None, job, None))
+
+    def cancel(self, uid) -> bool:
+        """An offer still waiting taken out of the queue (its message, when written, is kept for the next time)."""
+        with self.wake:
+            it = next((it for it in self.todo if it[0] == "open" and it[1] == uid), None)
+            if it is None:
+                return False
+            self.todo.remove(it)
+            with self.lock:
+                self.status.pop(uid, None)
+            self._number()
+            return True
+
+    def forget(self, uid) -> bool:
+        """A finished offer taken off the list; its window stays open. Never one waiting or being filled."""
+        with self.wake:
+            if self.current == uid or any(it[1] == uid for it in self.todo):
+                return False
+            with self.lock:
+                return self.status.pop(uid, None) is not None
+
+    def open_anyway(self):
+        """The user's choice: the next offer opens although the computer is short of memory."""
+        with self.wake:
+            self._anyway = True
+            self.wake.notify_all()
 
     def close(self, wait=10.0):
         """The window's own browser closed and its worker ended (tests: each test's window used to stay open until the
         end of the run, about 1 GB for 25 tests). The app's shared browser is only disconnected, never closed."""
         if self.thread is not None and self.thread.is_alive():
-            self.q.put(("close", None, None, None))
+            with self.wake:
+                self.todo.appendleft(("close", None, None, None, None))
+                self.wake.notify_all()
             self.thread.join(wait)
+        if self._prep is not None:
+            self._prep.shutdown(wait=False, cancel_futures=True)
+            self._prep = None
+
+    def _after(self) -> str:
+        return "…" if self.current is None else " (right after the offer being filled now)…"
+
+    def _prepare(self, prepare):
+        """prepare() started in the background (2 at a time): the messages of the offers asked are written while the
+        offers before them fill."""
+        if prepare is None:
+            return None
+        if self._prep is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._prep = ThreadPoolExecutor(max_workers=2, thread_name_prefix="apply-prepare")
+        fut = self._prep.submit(prepare)
+        fut.add_done_callback(lambda _f: self._renumber())
+        return fut
+
+    def _renumber(self):
+        with self.wake:
+            self._number()
+            self.wake.notify_all()
+
+    def _put(self, item):
+        """A user's action: before the offers still waiting, after the user's actions asked before it."""
+        with self.wake:
+            i = next((k for k, it in enumerate(self.todo) if it[0] == "open"), len(self.todo))
+            self.todo.insert(i, item)
+            self._number()
+            self.wake.notify_all()
+        self._start()
+
+    def _number(self):
+        """Each waiting offer's message: how many applications are before it, its message being written or ready, the
+        memory it waits for. Called with self.wake held."""
+        ahead = 1 if self.current is not None and self.current in self.status else 0
+        for it in self.todo:
+            if it[0] != "open":
+                continue
+            writing = it[4] is not None and not it[4].done()
+            if ahead:
+                msg = (f"In the queue: {ahead} application{'s' if ahead > 1 else ''} before it, filled one after the other"
+                       + ("; its message is being written meanwhile." if writing else
+                          "; its message is ready." if it[4] is not None else "."))
+            elif self.short_of_memory is not None:
+                msg = (f"Next, waiting for memory: the computer has {self.short_of_memory} MB free. Submit or close the "
+                       "windows of the applications you finished; it opens by itself then (or 'Open it anyway').")
+            else:
+                msg = "Next: opening the offer in the application window…"
+            with self.lock:
+                if self.status.get(it[1], {}).get("state") == "queued":
+                    self.status[it[1]]["message"] = msg
+            ahead += 1
+
+    def _tabs_open(self) -> int:
+        """The applications' tabs still open (the worker's thread only: the pages belong to it)."""
+        n = 0
+        for p in list(self.pages.values()):
+            try:
+                n += not p.is_closed()
+            except Exception:
+                pass
+        return n
+
+    def _next(self):
+        """The next thing to do (the worker's thread): the user's actions first, then the first offer waiting; a new
+        offer waits while the computer is short of memory and other applications' tabs are open (each takes 100-400 MB:
+        the user's 7.5 GB computer crashed once with several browsers)."""
+        with self.wake:
+            while True:
+                act = next((it for it in self.todo if it[0] != "open"), None)
+                if act is not None:
+                    self.todo.remove(act)
+                    self.current = act[1]
+                    self._number()
+                    return act
+                if self.todo:
+                    free = free_memory_mb()
+                    if free is not None and free < MIN_FREE_MB and not self._anyway and self._tabs_open():
+                        if self.short_of_memory is None:
+                            LOG.info("application window: %s MB free, the next offer waits", free)
+                        self.short_of_memory = free
+                        self._number()
+                        self.wake.wait(3)
+                        continue
+                    self.short_of_memory, self._anyway = None, False
+                    it = self.todo.popleft()
+                    self.current = it[1]
+                    self._number()
+                    return it
+                self.current = None
+                self.wake.wait()
+
+    def _letter(self, uid, job, fut):
+        """The offer's short message, written in the background since it was asked: waited for here (its page already
+        open) and kept with the offer's status (the app shows it, a resume uses it)."""
+        if fut is None:
+            return job
+        if not fut.done():
+            self._set(uid, state="working", message="The offer is open; writing its short message (AI)…")
+        try:
+            extra = fut.result(timeout=180) or {}
+        except Exception as e:
+            extra = {"letter": "", "letter_note": f"no message written: {str(e)[:150] or type(e).__name__}"}
+        self._set(uid, letter=extra.get("letter", ""), letter_note=extra.get("letter_note", ""))
+        return {**job, "letter": extra.get("letter", "")}
 
     def _start(self):
         if self.thread is None or not self.thread.is_alive():
@@ -3179,7 +3545,7 @@ class ApplyWindow:
                         raise RuntimeError("the app's browser did not start")
                     self.browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
                     ctx = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
-                return ctx, ctx.new_page()
+                return ctx, (self._own_window(ctx) if self.browser is not None else ctx.new_page())
             except Exception:
                 try:
                     if self.headless:
@@ -3189,6 +3555,24 @@ class ApplyWindow:
                 self._disconnect()  # the app's browser: only the connection, never its window (the app's tab is there)
                 ctx = None
         raise RuntimeError("the application window could not be opened")
+
+    def _own_window(self, ctx):
+        """A new offer's page in a browser window of its own, opened behind the user's (the user's request, 28 Nov 2026:
+        quick whatever the user looks at). Measured that day on the user's computer (GNOME, Wayland): a window behind the
+        app's, or minimized, fills at full speed, with or without the speed flags; a tab opened in the background is never
+        drawn and its clicks wait forever (without the flags), and a tab opened in front takes the app's place in its
+        window. -> the page; a tab, as before, when the browser refuses."""
+        try:
+            cdp = self.browser.new_browser_cdp_session()
+            try:
+                with ctx.expect_page(lambda p: p.url in ("", "about:blank"), timeout=15000) as info:
+                    cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True, "background": True})
+                return info.value
+            finally:
+                cdp.detach()
+        except Exception as e:
+            LOG.info("application window: no window of its own (%s), a tab instead", str(e)[:120])
+            return ctx.new_page()
 
     def _disconnect(self):
         b, self.browser = getattr(self, "browser", None), None
@@ -3203,7 +3587,7 @@ class ApplyWindow:
         with sync_playwright() as pw:
             ctx = None
             while True:
-                kind, uid, url, job = self.q.get()
+                kind, uid, url, job, fut = self._next()
                 if kind == "close":
                     try:
                         if self.headless and ctx is not None:
@@ -3216,6 +3600,7 @@ class ApplyWindow:
                 try:
                     http = None
                     if kind == "open":
+                        self._set(uid, state="opening", message="Opening the offer in the application window…")
                         ctx, page = self._page(pw, ctx)
                         try:
                             resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -3230,6 +3615,7 @@ class ApplyWindow:
                             self._set(uid, state="no_form", filled=[], message=_open_failed(str(e)), site=site_of(url))
                             continue
                         settle(page, idle=10000)
+                        job = self._letter(uid, job, fut)  # written meanwhile: the page loaded while the AI wrote it
                     elif kind == "link":
                         page = self.pages.get(uid)
                         if page is None or page.is_closed():
@@ -3272,11 +3658,17 @@ class ApplyWindow:
                         status = {"state": "gone", "message": f"This offer's page answers 'not found' (HTTP {http}): the "
                                   "offer is probably filled or closed."}
                     self.pages[uid] = page
-                    page.bring_to_front()
+                    if kind != "open" or not any(it[0] == "open" for it in list(self.todo)):
+                        page.bring_to_front()  # not when the next offer opens now: its own tab comes to the front
                     self._set(uid, **{"filled": [], **status, "steps": notes[-8:]})
                 except Exception as e:
                     ctx = None if "closed" in str(e).lower() or "target" in str(e).lower() else ctx
                     self._set(uid, state="error", message=f"The window could not do it: {str(e)[:160]}")
+                finally:
+                    with self.wake:
+                        self.current = None
+                        self.done = (self.done + [(kind, uid)])[-50:]
+                        self._number()
 
 
 WINDOW = ApplyWindow(headless=_HIDDEN)

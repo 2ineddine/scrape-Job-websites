@@ -367,7 +367,45 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
     workers, pkey, stop = _workers(cfg), profile_key(profile), threading.Event()
     cap, max_wait = int(cfg.get("max_ai_jobs_per_run") or 0), float(cfg.get("ai_wait_max", 1800))
     lock = threading.Lock()
-    state = {"active": 0, "resume_at": 0.0, "started": 0, "unusable": 0, "said_wait": 0.0}
+    state = {"active": 0, "resume_at": 0.0, "started": 0, "unusable": 0, "said_wait": 0.0, "early": _cv_ready(cfg),
+             "matching_now": set()}
+    matching = set()
+
+    def early_match():
+        """While no offer waits to be read (websites still being read), a relevant offer whose reading is final is matched
+        with the CV now rather than after the whole analysis (27 Nov 2026: 31 min of CV matching after the analysis, the
+        AI idle for most of the reading). Half the workers at most; the end of the analysis matches the rest."""
+        ckey = state["early"]
+        if ckey is None or (cap and len(matching) >= cap):
+            return False
+        with SessionLocal() as c:
+            rows = c.query(Job.id, Job.extra).filter(Job.status == "relevant", Job.match_score.is_(None)).limit(60).all()
+        with lock:
+            busy = len(state["matching_now"])
+            jid = next((i for i, ex in rows if i not in matching and ((ex or {}).get("ai_level", 0) < WEAK_LEVEL
+                                                                     or (ex or {}).get("first_reading"))), None)
+            if jid is None or busy >= max(1, workers // 2):
+                return False
+            matching.add(jid)
+            state["matching_now"].add(jid)
+            state["active"] += 1  # the workers end only once it is done: never matched twice
+        try:
+            if not state.get("said_early"):
+                state["said_early"] = True
+                prog.say("CV matching starts now, while the AI waits for the next websites' offers")
+            if _match_one(jid, cfg, keys, ckey):
+                prog.inc("matched")
+        except (MalformedOutput, RequestTooLarge):
+            pass  # this offer's answer only: matched again at the end
+        except (QuotaExhausted, BudgetExceeded, AIError):
+            state["early"] = None  # the models are busy or out: the end of the analysis matches the rest
+        except Exception:  # noqa: BLE001 - matched again at the end
+            pass
+        finally:
+            with lock:
+                state["matching_now"].discard(jid)
+                state["active"] -= 1
+        return True
 
     def relevant():  # the 'Relevant' tile: the same count as the header and the Results view
         with SessionLocal() as c:
@@ -502,6 +540,8 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
                     return
                 state["active"] += item is not None
             if item is None:
+                if not feed.closed.is_set() and early_match():
+                    continue
                 time.sleep(0.2)
                 continue
             try:
@@ -542,6 +582,38 @@ def _say_models(prog, t0):
             for _, m, ok, bad, secs, lim, peak in rows))
 
 
+def _cv_ready(cfg):
+    """The CVs' key when offers can be matched now (a CV uploaded and read, its text allowed to the models), else None."""
+    try:
+        with SessionLocal() as s:
+            if not [c for c in s.query(CVDocument).filter_by(enabled=True) if c.status == "ok"]:
+                return None
+            ckey = cv_key(s)
+        require_cv_consent(cfg)
+    except Exception:  # noqa: BLE001 - no consent, no CV: matched (or explained) at the end, as before
+        return None
+    return ckey
+
+
+def _match_one(jid, cfg, keys, ckey):
+    """One relevant offer matched with the CVs. -> True when done, None when it is no longer to match."""
+    with SessionLocal() as ws:
+        j = ws.get(Job, jid)
+        if j is None or j.status != "relevant" or j.match_score is not None:
+            return None
+        try:
+            match_job(ws, j, cfg, keys)
+            if j.match_score is not None:  # the CVs it was matched with: the next scans reuse it only for these
+                j.extra = {**(j.extra or {}), "cv_key": ckey}
+                if j.match_score < cfg.get("min_match", 0):
+                    j.status, j.reason = "excluded", f"CV match {j.match_score:.0f} is below your minimum ({cfg['min_match']})"
+                ws.commit()
+        except Exception:
+            ws.rollback()
+            raise
+    return True
+
+
 def _match_cvs(cfg, keys, prog, workers):
     with SessionLocal() as s:
         order = [j.id for j in s.query(Job).filter(Job.status == "relevant", Job.match_score.is_(None))
@@ -565,19 +637,7 @@ def _match_cvs(cfg, keys, prog, workers):
     def match(jid):
         if stop.is_set() or prog.cancel.is_set():
             return None
-        with SessionLocal() as ws:
-            j = ws.get(Job, jid)
-            try:
-                match_job(ws, j, cfg, keys)
-                if j.match_score is not None:  # the CVs it was matched with: the next scans reuse it only for these
-                    j.extra = {**(j.extra or {}), "cv_key": ckey}
-                    if j.match_score < cfg.get("min_match", 0):
-                        j.status, j.reason = "excluded", f"CV match {j.match_score:.0f} is below your minimum ({cfg['min_match']})"
-                    ws.commit()
-            except Exception:
-                ws.rollback()
-                raise
-        return True
+        return _match_one(jid, cfg, keys, ckey)
 
     for jid, out in _in_parallel(order, match, workers):
         if isinstance(out, MalformedOutput):

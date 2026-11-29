@@ -556,3 +556,52 @@ def test_no_module_of_the_app_defines_the_same_name_twice():
                     twice.append(f"{os.path.basename(path)}: {name}")
                 seen.add(name)
     assert not twice, twice
+
+
+
+def test_a_company_page_read_through_a_challenged_platform_falls_back_at_once(monkeypatch):
+    """28 Nov 2026: Novartis's own page is read through Workday; Workday's anti-bot protection challenged the app (HTTP 429,
+    'cf-mitigated: challenge') and its reading waited 16 min before its own search page gave its offers in 1 min. A company
+    page (fail_fast) stops at the first challenge, and does not ask again for a while; an address ON the platform still
+    waits its turn (nothing else to read), and a plain 'slow down' 429 is still waited out by everyone."""
+    from jobfinder import web
+    from jobfinder.config import CONFIG_DEFAULT, run_config
+    from jobfinder.web import AccessError
+    now, slept = [1000.0], []
+    monkeypatch.setattr(web.time, "time", lambda: now[0])
+    monkeypatch.setattr(web.time, "sleep", lambda s: (slept.append(s), now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(web, "check_url", lambda u: (True, ""))
+    monkeypatch.setattr(web, "_PACE", {})
+
+    class R:
+        def __init__(self, code, challenge=True):
+            self.status_code, self.text, self.encoding = code, "<p>ok</p>", "utf-8"
+            self.headers = {"content-type": "text/html; charset=utf-8"}
+            if code == 429 and challenge:
+                self.headers["cf-mitigated"] = "challenge"
+    asked = []
+
+    def fetcher(answers, fail_fast):
+        f = web.Fetcher({**run_config(CONFIG_DEFAULT), "retries": 2, "delay": 0.0, "respect_robots": False})
+        monkeypatch.setattr(f, "_robots", lambda u: type("Rb", (), {"delay": 0.0})())
+        monkeypatch.setattr(f.s, "request", lambda m, u, **k: (asked.append(u), answers.pop(0))[1])
+        f.fail_fast = fail_fast
+        return f
+    page = fetcher([R(429)], True)
+    try:
+        page.get("https://novartis.wd3.myworkdayjobs.com/wday/cxs/novartis/Novartis_Careers/jobs")
+        raise AssertionError("a challenged company page falls back")
+    except AccessError as e:
+        assert "own page" in str(e)
+    assert len(asked) == 1 and not [s for s in slept if s >= 10]  # one request, no wait
+    again = fetcher([R(200)], True)  # another company page a moment later: not asked at all
+    try:
+        again.get("https://roche.wd3.myworkdayjobs.com/wday/cxs/roche/x/jobs")
+        raise AssertionError("the platform was challenged a moment ago")
+    except AccessError:
+        assert len(asked) == 1
+    own = fetcher([R(429), R(200)], False)  # an address ON the platform: waits its turn, then reads
+    assert own.get("https://sanofi.wd3.myworkdayjobs.com/wday/cxs/sanofi/x/jobs").status_code == 200
+    web._CHALLENGED.clear()
+    busy = fetcher([R(429, challenge=False), R(200)], True)  # a plain 'slow down': waited out, even by a company page
+    assert busy.get("https://acme.wd3.myworkdayjobs.com/wday/cxs/acme/x/jobs").status_code == 200

@@ -347,6 +347,16 @@ def test_the_app_puts_back_france_and_the_date_itself():
     assert with_own_filters("https://recrute.carrefour.fr/offres", {}).endswith("?order=desc&sort=post_date_extern")  # newest first always
     assert with_own_filters("https://www.capgemini.com/x", {}) == "https://www.capgemini.com/x"  # France not asked
     assert with_own_filters("https://other.fr/jobs", cfg) == "https://other.fr/jobs"
+    # 28 Nov 2026: Choisir le service public's date filter is in its path (its list is not sorted by date: 69 pages -> 2)
+    csp = "https://choisirleservicepublic.gouv.fr/nos-offres/filtres/mot-cles/data/type/2349-2267/"
+    assert with_own_filters(csp, {"date_preset": "Last 24 hours"}) == csp + "date-de-publication/dernieres_48_heures/"
+    assert with_own_filters(csp.rstrip("/"), {"date_preset": "Last 7 days"}) == csp + "date-de-publication/7_derniers_jours/"
+    assert with_own_filters(csp, {"date_preset": "Last 30 days"}) == csp  # no period holds a month: every page is read
+    assert with_own_filters(csp, {"date_preset": "All dates"}) == csp
+    done = csp + "date-de-publication/7_derniers_jours/"
+    assert with_own_filters(done, {"date_preset": "Last 24 hours"}) == done  # a date already chosen in the address: kept
+    from jobfinder.sitefilters import own_date_filter  # a list of the recent offers only: never compared with its usual size
+    assert own_date_filter(csp, {"date_preset": "Last 24 hours"}) and not own_date_filter(csp, {"date_preset": "Last 30 days"})
 
 
 def test_workday_france_offices_without_a_country_list():
@@ -2973,3 +2983,32 @@ def test_a_job_platform_found_from_the_company_name_is_remembered_and_read_first
     st = ScanState()
     list(crawl_source(F({"valtech.com/career": page}), url, {**CFG(), "_keys": None, "_reader_hints": hints}, set(), st))
     assert st.board_failed and len(searched) == 2, (st.board_failed, searched)
+
+
+def test_a_page_holding_next_to_nothing_of_the_offers_it_announces_is_rendered(monkeypatch):
+    """28 Nov 2026 (Crédit Mutuel): '528 offres' announced, 2 offers in the page's own data and a 'next page' giving none:
+    the page was never rendered (only an EMPTY page was), 15 offers read instead of 300 the day before. A page holding
+    next to nothing of what it announces is rendered, its 'more' clicked; one holding most of them is not."""
+    import json as _json
+    from jobfinder import crawler
+    from jobfinder.crawler import crawl_generic
+    ld = lambda i: {"@context": "https://schema.org", "@type": "JobPosting", "title": f"Ingénieur données {i} (H/F)",
+                    "datePosted": TODAY, "url": f"https://bank.fr/fr/offre-{i}.html",
+                    "jobLocation": {"@type": "Place", "address": {"addressLocality": "Paris", "addressCountry": "FR"}}}
+    page = ("<html><body><h1>Nos offres</h1><p>528 offres</p>" + "".join(
+        f'<script type="application/ld+json">{_json.dumps(ld(i))}</script><a href="/fr/offre-{i}.html">Ingénieur données {i} (H/F)</a>'
+        for i in range(2)) + '<a href="/fr/nos_offres.html?page=2">Suivant</a></body></html>')
+    rendered = "<html><body><p>528 offres</p>" + "".join(
+        f'<a href="/fr/offre-{i}.html">Ingénieur données {i} (H/F)</a>' for i in range(40)) + "</body></html>"
+    asked = []
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (asked.append(cfg.get("_more_clicks")), (rendered, []))[1])
+    f = SiteFetcher({"nos_offres.html?page=2": "<html><body><p>528 offres</p></body></html>", "nos_offres.html": page,
+                     "offre-": lambda u: f"<html><body><h1>Ingénieur données</h1><p>Paris. Publié le {TODAY}</p></body></html>"})
+    list(crawl_generic(f, "https://bank.fr/fr/nos_offres.html", CFG(), set(), ScanState()))
+    assert asked and asked[0] == 80 and "page rendered with JavaScript: 0 jobs, 40 job links" in f.notes, (asked, f.notes)
+    assert sum(1 for u in f.calls if "/offre-" in u) >= 30  # the rendered list's offers are read
+    asked.clear()  # a page holding most of what it announces ('3 offres', 2 in its data): never rendered for that
+    few = page.replace("528 offres", "3 offres").replace('<a href="/fr/nos_offres.html?page=2">Suivant</a>', "")
+    list(crawl_generic(SiteFetcher({"nos_offres.html": few, "offre-": f.routes["offre-"]}), "https://bank.fr/fr/nos_offres.html",
+                       CFG(), set(), ScanState()))
+    assert asked == []

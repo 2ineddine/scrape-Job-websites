@@ -97,3 +97,20 @@ def test_an_offer_can_be_ticked_as_applied_and_the_applications_have_their_page(
     assert "CheckboxColumn(" in fns["page_results"] and "SelectboxColumn(options=APPLICATION_STATES" in fns["page_applications"]
     assert "add_application(s, title" in fns["page_applications"] and '"applications.csv"' in fns["page_applications"]
     assert 'st.Page(page_applications, title="Applications"' in src
+
+
+def test_an_offer_asked_while_another_fills_is_queued_and_the_page_is_never_blocked():
+    """The user's request (28 Nov 2026): 'Open and fill' on an offer, then the next offer chosen at once: the click
+    returns at once (the short message is written in the window's background pool, which no rerun of the page stops),
+    the offers fill one after the other, and a list on the Results page shows them all, each card one click away."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert "prepare=lambda: _prepare_letter(uid)" in fns["_start_fill"]
+    assert "_apply_letter(" not in fns["_start_fill"] and "st.spinner" not in fns["_start_fill"]
+    assert "_apply_letter(s, j)" in fns["_prepare_letter"] and "SessionLocal()" in fns["_prepare_letter"]
+    assert "apply_letter_{" not in src  # the message is kept by the window, never in one page's session
+    assert "(_fill_queue)()" in fns["page_results"] and '"card_uid"' in fns["page_results"]
+    assert "WINDOW.cancel(uid)" in fns["_fill_queue"] and "WINDOW.forget(" in fns["_fill_queue"]
+    assert "open_anyway()" in fns["_fill_queue"]
+    assert 'disabled=stt.get("state") == "queued"' in fns["_apply_controls"]

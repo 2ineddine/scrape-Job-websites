@@ -307,3 +307,30 @@ def test_a_model_whose_service_cannot_be_reached_is_not_asked_again_under_the_ot
     assert llm.call_json("u1", A, cfg, s, keys).ok
     assert [c for c in calls if c[:2] == BEST[:2]] == [("gemini", "gemini-3.6-flash", "g1")]  # once, not once per key
     assert calls[-1][:2] == ("gemini", "gemini-3.5-flash")  # the next model of the ladder answered
+
+
+def test_paid_models_first_with_the_free_tiers_as_backup_and_free_tiers_by_default(monkeypatch):
+    """The user's request (1 Dec 2026): a user paying for an API puts their paid models first ('My paid models first'),
+    the free tiers' ladder staying as the backup; the default stays the free tiers' ladder with automatic switching, a
+    billed model last. A paid model put first is read as the best level (its readings are not read again)."""
+    from jobfinder import llm
+    monkeypatch.setattr(llm, "_gone", lambda: {})
+    keys = {"gemini": "g1", "groq": "q1", "anthropic": "a1", "xai": "x1"}
+    base = {"auto_models": True, "model": {"provider": "ollama", "model": "llama3.1"}}
+    free = llm.model_chain(base, keys)
+    assert free[0] == ("gemini", "gemini-3.6-flash", "gemini") and ("xai", "grok-4.3", "xai") in free
+    assert not any(p == "anthropic" for p, _, _ in free)  # a paid key alone changes nothing in the default mode
+    assert free.index(("xai", "grok-4.3", "xai")) > free.index(("groq", "openai/gpt-oss-120b", "groq"))  # billed: last
+    paid = llm.model_chain({**base, "ai_mode": "paid_first",
+                            "paid_models": [["anthropic", "claude-sonnet-5-5"], ["xai", "grok-4.3"], ["openai", "gpt-x"]]}, keys)
+    assert paid[:2] == [("anthropic", "claude-sonnet-5-5", "anthropic"), ("xai", "grok-4.3", "xai")]  # (no OpenAI key: skipped)
+    assert paid[2] == ("gemini", "gemini-3.6-flash", "gemini") and paid.count(("xai", "grok-4.3", "xai")) == 1
+    assert llm.level(("anthropic", "claude-sonnet-5-5", "anthropic")) == 1 < llm.WEAK_LEVEL
+    # the cap on billed calls per scan protects the free mode's xAI backup, never the user's own paid models
+    monkeypatch.setitem(llm.USAGE, "billed", 10 ** 6)
+    assert not llm._billed_out(("xai", "grok-4.3", "xai"), {"max_billed_calls": 100})  # put first: the user's to spend
+    llm.model_chain(base, keys)
+    assert llm._billed_out(("xai", "grok-4.3", "xai"), {"max_billed_calls": 100})  # the free mode's backup: capped
+    llm.model_chain(base, keys)  # back to the free mode: no model is put first any more
+    assert llm.level(("anthropic", "claude-sonnet-5-5", "anthropic")) > llm.WEAK_LEVEL
+    assert llm.model_chain({**base, "auto_models": False, "ai_mode": "paid_first"}, keys) == [("ollama", "llama3.1", "ollama")]

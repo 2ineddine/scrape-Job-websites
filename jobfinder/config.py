@@ -32,6 +32,9 @@ CONFIG_DEFAULT = {
     "send_cv_remote_ok": False,
     "cv_consent_providers": [],  # with automatic switching: the hosted providers allowed to receive the CV
     "auto_models": True,  # start with the most capable model, move down the ladder when a limit is reached (llm.LADDER)
+    # 'free': the free tiers' ladder, switching automatically (a billed model last); 'paid_first': the user's paid models
+    # (paid_models: [[provider, model]]) first, the free ladder as their backup
+    "ai_mode": "free", "paid_models": [],
     "model": {"provider": "ollama", "model": "llama3.1"},  # the one model when automatic switching is off, else the last resort
     "providers": {
         "ollama": {"base_url": "http://localhost:11434"},

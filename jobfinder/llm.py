@@ -404,8 +404,14 @@ _LEVEL = {m: i for i, lv in enumerate(LEVELS, 1) for m in lv}
 WEAK_LEVEL = 3
 
 
+_PREFERRED: set = set()  # the paid models the user puts first (Settings, 'My paid models first'): the best level
+
+
 def level(step) -> int:
-    """Quality level of a model (1 = best); the model chosen in Settings, outside the ladder, comes after all of them."""
+    """Quality level of a model (1 = best); a paid model the user puts first is 1; the model chosen in Settings, outside the
+    ladder, comes after all of them."""
+    if (step[0], step[1]) in _PREFERRED:
+        return 1
     return _LEVEL.get((step[0], step[1]), len(LEVELS) + 1)
 
 
@@ -443,8 +449,19 @@ def model_chain(cfg, keys=None) -> list:
     own = (t["provider"], t["model"], t["provider"])
     if not cfg.get("auto_models"):
         return [own]
+    global _PREFERRED
     gone = _gone()
     chain = [(p, m, slot) for p, m in LADDER for slot in (p, f"{p}#2", f"{p}#3", f"{p}#4", f"{p}#5") if get_key(slot, keys) and f"{slot}|{m}" not in gone]
+    if cfg.get("ai_mode") == "paid_first":
+        # 'My paid models first' (a user paying for an API): the models chosen, in their order, before the free ladder,
+        # which stays as the backup when a paid key is refused or out of credits. 'free' (the default): the free tiers'
+        # ladder as before, a billed model only once every free quota is out
+        mine = [(p, m) for p, m in (cfg.get("paid_models") or []) if p and m]
+        _PREFERRED = set(mine)
+        first = [(p, m, p) for p, m in mine if get_key(p, keys) and f"{p}|{m}" not in gone]
+        chain = first + [x for x in chain if (x[0], x[1]) not in _PREFERRED]
+    else:
+        _PREFERRED = set()
     if own not in chain and (t["provider"] not in PAID or get_key(t["provider"], keys)):
         chain.append(own)
     return chain or [own]
@@ -571,7 +588,10 @@ BUSY_WAIT = 300   # every model of the best level busy that long (seconds): the 
 
 
 def _billed_out(step, cfg) -> bool:
-    return step[0] in BILLED and USAGE["billed"] >= int(cfg.get("max_billed_calls", 100))
+    """The billed backup (xAI, used once every free quota is out) stops at max_billed_calls a scan. A paid model the user
+    put first ('My paid models first') is theirs to spend on: never capped here."""
+    return step[0] in BILLED and (step[0], step[1]) not in _PREFERRED and \
+        USAGE["billed"] >= int(cfg.get("max_billed_calls", 100))
 
 
 def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):

@@ -27,7 +27,7 @@ from jobfinder.config import (APPLICANT_DEFAULT, CONFIG_DEFAULT, PRESET_DAYS, PR
                              upgrade_profile)
 from jobfinder.scan import PROBLEM_ORDER, Progress, run_scan, site_problem
 from jobfinder.store import (ENV_KEYS, CoverLetter, CVDocument, Job, SessionLocal, Source, ensure_gitignore, file_coverage,
-                             get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, load_new_sources, save_key,
+                             get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, load_new_sources, save_key, delete_key,
                              scan_ended, scan_running_elsewhere, set_setting, wipe_session_data, recent_count,
                              forget_recent_offers, restart_session, unfinished_scan, Application, APPLICATION_STATES,
                              add_application, applied_offers, set_applied)
@@ -1114,29 +1114,60 @@ def _cv_and_letter(s, j):
 
 
 # =================================================================== page 3: settings (AI model + search profile)
+AI_MODES = {"free": "Free tiers, switching automatically", "paid_first": "My paid models first, free tiers as backup",
+            "single": "One model only"}
+# every key the app can use: (name, plan, where to get it)
+KEY_INFO = {"gemini": ("Google Gemini", "free tier", "https://aistudio.google.com/apikey"),
+            "groq": ("Groq", "free tier", "https://console.groq.com/keys"),
+            "nvidia": ("NVIDIA NIM", "free developer access", "https://build.nvidia.com"),
+            "openrouter": ("OpenRouter", "free ':free' models; others billed with credits", "https://openrouter.ai/keys"),
+            "cohere": ("Cohere", "free trial (1,000 calls a month)", "https://dashboard.cohere.com/api-keys"),
+            "anthropic": ("Anthropic (Claude)", "paid", "https://console.anthropic.com/settings/keys"),
+            "openai": ("OpenAI", "paid", "https://platform.openai.com/api-keys"),
+            "xai": ("xAI (Grok)", "paid", "https://console.x.ai"),
+            "jobspipe": ("JobsPipe — job data, not AI", "paid", "https://jobspipe.dev")}
+SLOT_NAME = {"": "key", "#2": "second key", "#3": "third key", "#4": "fourth key", "#5": "fifth key"}
+
+
+def _slots(prov):
+    return [prov] + [f"{prov}#{n}" for n in range(2, 6) if f"{prov}#{n}" in ENV_KEYS]
+
+
 def settings_ai():
-    c["auto_models"] = st.toggle("Switch models automatically", c["auto_models"],
-                                 help="Starts with the most capable model. When a limit is reached, the next one takes over.")
+    """How the app uses AI (the user's choice, 1 Dec 2026): the free tiers' ladder with automatic switching (the default),
+    the user's paid models first with the free tiers as backup, or one model; then the API keys."""
+    cur = c.get("ai_mode", "free") if c["auto_models"] else "single"
+    mode = st.radio("How the app uses AI", list(AI_MODES), list(AI_MODES).index(cur) if cur in AI_MODES else 0,
+                    format_func=AI_MODES.get, horizontal=True, key="ai_mode_choice")
+    c["auto_models"], c["ai_mode"] = mode != "single", ("paid_first" if mode == "paid_first" else "free")
+    st.caption({"free": "The best free model first; when its limit is reached, the next one takes over, and the better one "
+                        "comes back once its limit has passed. A billed model (xAI) only when every free quota is out.",
+                "paid_first": "The paid models below first, in their order (no free quota to wait for); the free tiers take over "
+                              "when a paid key is refused or out of credits.",
+                "single": "Only the model chosen below; when it is out, the analysis waits or stops."}[mode])
+    if mode == "paid_first":
+        mine = [list(x) for x in (c.get("paid_models") or [])]
+        if not mine:
+            st.info("Add your paid models below: choose the provider, load its models, pick one, then 'Use it first'.",
+                    icon=":material/info:")
+        for i, (prov_, model_) in enumerate(mine):
+            r1, r2 = st.columns([5, 1], vertical_alignment="center")
+            ok = bool(KEYS.get(prov_) or os.environ.get(ENV_KEYS.get(prov_, ""), ""))
+            r1.html(chips([(f"{i + 1}. {KEY_INFO.get(prov_, (prov_,))[0]} / {model_}", "navy"),
+                           ("" if ok else "no key saved: skipped", "red")]))
+            if r2.button("Remove", key=f"pm_rm{i}", width="stretch"):
+                c["paid_models"] = [x for k, x in enumerate(mine) if k != i]
+                st.rerun()
     if c["auto_models"]:
         nth = {"#2": " (second key)", "#3": " (third key)", "#4": " (fourth key)", "#5": " (fifth key)"}
-        order = [f"{i}. {p} / {m}" + nth.get(k[len(p):], "") for i, (p, m, k) in enumerate(llm.model_chain(c, KEYS), 1)]
+        order = [f"{i}. {p_} / {m}" + nth.get(k[len(p_):], "") for i, (p_, m, k) in enumerate(llm.model_chain(c, KEYS), 1)]
         st.caption("Order of use: " + " → ".join(order))
     provs = list(c["providers"])
     models = st.session_state.setdefault("models", {})
     a, b = st.columns([1, 2], vertical_alignment="bottom")
     prov = a.selectbox("Provider", provs, index=provs.index(CFG["model"]["provider"]) if CFG["model"]["provider"] in provs else 0,
                        format_func=lambda x: {"ollama": "ollama (local, free)", "openrouter": "Open Router", "xai": "xAI (Grok)", "cohere": "Cohere", "nvidia": "NVIDIA NIM"}.get(x, x))
-    if prov != "ollama":
-        have = prov in KEYS or os.environ.get(ENV_KEYS[prov])
-        key = b.text_input(f"API key for {prov}", type="password", placeholder="key saved" if have else "paste your key")
-        if key and st.button("Save key"):
-            try:
-                save_key(prov, key)
-                st.toast(f"Key saved for {prov}")
-                st.rerun()
-            except ValueError as e:
-                st.error(str(e))
-    if st.button("Load the models", icon=":material/sync:"):
+    if b.button("Load the models", icon=":material/sync:"):
         with st.spinner("Contacting the provider…"):
             ok, ms_, msg = llm.list_models(prov, c, KEYS)
         (st.success if ok else st.error)(msg)
@@ -1144,12 +1175,70 @@ def settings_ai():
             models[prov] = ms_
     if models.get(prov):
         ms = models[prov]
-        cur = CFG["model"]["model"] if CFG["model"]["provider"] == prov and CFG["model"]["model"] in ms else ms[0]
+        cur_m = CFG["model"]["model"] if CFG["model"]["provider"] == prov and CFG["model"]["model"] in ms else ms[0]
         ok = llm.VERIFIED.get(prov, [])
-        c["model"] = {"provider": prov, "model": st.selectbox("Model", ms, ms.index(cur),
-                                                              format_func=lambda m: f"{m}  (tested)" if m in ok else m)}
+        pick = st.selectbox("Model", ms, ms.index(cur_m), format_func=lambda m: f"{m}  (tested)" if m in ok else m)
         st.caption("Tested: checked on this app's tasks (offer analysis, publication date, lab pages, browser).")
-    st.caption(f"In use: **{c['model']['provider']} / {c['model']['model']}**")
+        if mode == "paid_first":
+            if st.button("Use it first", icon=":material/vertical_align_top:",
+                         disabled=[prov, pick] in [list(x) for x in (c.get("paid_models") or [])]):
+                c["paid_models"] = [list(x) for x in (c.get("paid_models") or [])] + [[prov, pick]]
+                st.rerun()
+        else:
+            c["model"] = {"provider": prov, "model": pick}
+    if mode != "paid_first":
+        st.caption(f"{'Last resort' if mode == 'free' else 'In use'}: **{c['model']['provider']} / {c['model']['model']}**")
+    settings_keys()
+
+
+def settings_keys():
+    """The API keys, kept in api_keys.txt on this computer only: added, replaced, tested, deleted. A second key of a free
+    tier gives its models a quota of their own."""
+    st.html('<div class="jf-section">API keys</div>')
+    st.caption("Kept in `api_keys.txt` on this computer only (never shared, never in the project's history); each key is "
+               "sent only to its own provider. A second, third… key of a free tier gives the same models their own quota.")
+    saved = load_keys()  # the file as it is now (a key just saved or deleted)
+    for prov, (name, plan, url) in KEY_INFO.items():
+        have = [(slot, saved.get(slot) or os.environ.get(ENV_KEYS[slot], "")) for slot in _slots(prov)]
+        have = [(slot, k) for slot, k in have if k]
+        r1, r2 = st.columns([5, 2], vertical_alignment="center")
+        r1.html(chips([(name, "navy"), (plan, "green" if "free" in plan else "yellow")] +
+                      [(f"{SLOT_NAME[slot[len(prov):]]} {llm.mask(k)}", "") for slot, k in have] +
+                      ([("no key", "")] if not have else [])))
+        if have and prov != "jobspipe" and r2.button("Test", key=f"kt_{prov}", width="stretch", icon=":material/bolt:",
+                                                     help="Asks the provider for its models with each key"):
+            for slot, k in have:
+                ok, ms_, msg = llm.list_models(prov, c, {prov: k})
+                (st.success if ok else st.error)(f"{name}, {SLOT_NAME[slot[len(prov):]]}: {msg}")
+    with st.form("add_key", clear_on_submit=True, border=False):
+        f1, f2, f3 = st.columns([2, 1, 3], vertical_alignment="bottom")
+        prov = f1.selectbox("Provider", list(KEY_INFO), format_func=lambda x: KEY_INFO[x][0], key="key_prov")
+        slot = f2.selectbox("Which key", ["", "#2", "#3", "#4", "#5"], format_func=SLOT_NAME.get, key="key_slot")
+        key = f3.text_input("API key", type="password", placeholder="paste the key", key="key_value")
+        s1, s2 = st.columns([1, 1])
+        save, drop = s1.form_submit_button("Save the key", icon=":material/save:"), \
+            s2.form_submit_button("Delete this key", icon=":material/delete:")
+    name = prov + slot
+    if save:
+        if name not in ENV_KEYS:
+            st.error(f"{KEY_INFO[prov][0]} takes no {SLOT_NAME[slot]}.")
+        elif not key.strip():
+            st.error("Paste the key first.")
+        else:
+            try:
+                save_key(name, key)
+                st.toast(f"{KEY_INFO[prov][0]}: {SLOT_NAME[slot]} saved", icon=":material/key:")
+                st.rerun()
+            except ValueError as e:
+                st.error(str(e))
+    if drop:
+        if name in load_keys():
+            delete_key(name)
+            st.toast(f"{KEY_INFO[prov][0]}: {SLOT_NAME[slot]} deleted", icon=":material/delete:")
+            st.rerun()
+        else:
+            st.warning(f"No {SLOT_NAME[slot]} saved for {KEY_INFO[prov][0]}"
+                       + (" (it comes from an environment variable)" if os.environ.get(ENV_KEYS.get(name, ""), "") else "."))
 
 
 def settings_profile():
@@ -1164,8 +1253,9 @@ def settings_profile():
 
 
 def page_settings():
-    shell("Settings", "The AI model and your search profile. Every change is saved automatically.", "Preferences")
-    t1, t2 = st.tabs(["AI model", "Search profile"])
+    shell("Settings", "How the app uses AI, your API keys and your search profile. Every change is saved automatically.",
+          "Preferences")
+    t1, t2 = st.tabs(["AI & API keys", "Search profile"])
     with t1, st.container(border=True, key="card_ai"):
         settings_ai()
     with t2, st.container(border=True, key="card_profile"):

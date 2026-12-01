@@ -77,15 +77,20 @@ The app has no login: keep it on `127.0.0.1`, or reach it through an SSH tunnel 
 You do **not** need a collection of keys. **One key from one provider runs the whole analysis**, for example an
 **Anthropic** key:
 
-1. Open **Settings**, choose **Anthropic** as the provider and paste your key (`sk-ant-…`), then **Save key**.
-2. Click **Load the models** and pick a Claude model. Every offer is then analysed and matched with it.
+1. Open **Settings → AI & API keys**. In **API keys**, choose **Anthropic (Claude)**, paste your key (`sk-ant-…`) and
+   click **Save the key** (**Test** asks the provider for its models; **Delete this key** removes it).
+2. Choose how the app uses AI:
+   - **Free tiers, switching automatically** (the default): the strongest free model first; when its quota is reached
+     the next one takes over, and the better one comes back once its limit has passed. A billed model (xAI) is used only
+     when every free quota is out. Add a second, third… key of a free tier (Gemini, Groq, OpenRouter, Cohere, NVIDIA)
+     to give its models more quota.
+   - **My paid models first, free tiers as backup**: for a paid key (Anthropic, OpenAI, xAI, OpenRouter credits). Load
+     the provider's models, pick one, click **Use it first** (several, in order); the free tiers take over when a paid
+     key is refused or out of credits.
+   - **One model only**: the model you pick, nothing else (a local **Ollama** model: free and private).
 
-The same goes for a single **OpenAI**, **Gemini**, **Groq**, **OpenRouter**, **Cohere** or **NVIDIA** key, or a local
-**Ollama** model (free and private). Keys are kept in `api_keys.txt` next to `app.py` (git-ignored) or in environment
-variables, never in the code.
-
-Have several free keys? Switch on **automatic models**: Job Finder starts with the strongest model and moves on when a
-quota is reached, so a scan never stops because one provider is busy.
+Each provider shows whether it has a free tier or is paid. Keys are kept in `api_keys.txt` next to `app.py` (git-ignored,
+readable by you only) or in environment variables, never in the code; each key is sent only to its own provider.
 
 ```mermaid
 flowchart LR
@@ -163,12 +168,15 @@ a minute, the clicks answering in a few milliseconds.
   French level, on-site / hybrid work in your city ('We are in the office 4 days a week: does this work for you?'; an
   office in another city is left to you), EU nationality, years of experience (asked in general only, never 'with C#'),
   full-time (and the contract type: CDI), current company, applied before, public official, interview adjustments,
-  'in-person in one of our offices', 'able to start in January?' (yes when you are available now), and 'I don't wish
+  'in-person in one of our offices', 'able to start in January?' (yes when you are available now; a start date picker
+  gets today's date), and 'I don't wish
   to answer' to voluntary diversity questions. 'Have you ever worked at MongoDB before?' is answered *No* only when your
   CV never names that company (checked on your computer, never sent anywhere), and left to you otherwise; a form's
   'Objet' gets 'Candidature : <the offer>'. A right to work or a visa asked for another country ('the right to work in
   the UK?') is left to you: your answer is about France (and the EU, for an EU national). Built from the custom questions of 319 real forms (Greenhouse, Lever, Ashby, Workable).
-  Never answered by the app: an arbitration agreement, or a question about using AI to apply.
+  A website's AI policy is agreed to when you allow the terms (Settings), like its privacy policy. Never answered by
+  the app: an arbitration agreement, or a statement that you applied without any AI (the short message it pastes is
+  written by AI).
 - **Drafts the open questions** ('What are you looking for in a role?') with AI from your CV and the offer's letter, for
   you to read and correct: only with the AI models allowed to receive your CV, at most 4 a form, never on a website
   asking for answers written without AI; a question your CV does not answer stays empty. The result names each one.
@@ -282,7 +290,7 @@ stateDiagram-v2
 - **Light on memory** (a 7.5 GB PC, the browser and editor open): at most 2 browsers read websites at once, the AI
   browser reader included, plus 1 for job pages, started afresh every 40 pages. In the 26 Nov 2026 test a full scan
   used 1 to 1.7 GB, more for a moment on very heavy pages.
-- **417 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
+- **422 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
 
 ## Responsible use
 

@@ -2883,3 +2883,51 @@ def test_a_question_drawn_after_the_form_looked_ready_is_answered_once_quiet(tmp
             assert scans  # the page as it is now, for the steps after
         finally:
             br.close()
+
+
+def test_a_start_date_picker_saying_nothing_of_its_format_gets_today_as_an_iso_date(tmp_path):
+    """1 Dec 2026 (Ashby, Voodoo / OpenAI: 'Potential Start Date', placeholder 'Pick date...', left empty: it refuses
+    28/11/2026 and keeps 2026-11-28): someone available now gets today's date, written YYYY-MM-DD."""
+    pw_api = pytest.importorskip("playwright.sync_api")
+    from datetime import date
+    (tmp_path / "f.html").write_text("""<html><body><form><div><div>Potential Start Date *</div><div>When would you be
+available for this new job ?</div><div><div><input id=d type=text placeholder="Pick date..." required></div></div></div>
+</form></body></html>""", encoding="utf-8")  # (its question beside it, no <label>, longer than a name: Ashby's)
+    with pw_api.sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            page = br.new_page()
+            page.goto((tmp_path / "f.html").as_uri())
+            done = fill_page(page, form_values({**AP, "availability": "immediately"}), "")
+            assert "availability" in done and page.locator("#d").input_value() == date.today().isoformat()
+        finally:
+            br.close()
+
+
+def test_a_website_s_ai_policy_is_agreed_to_never_an_arbitration_nor_a_without_ai_statement(tmp_path):
+    """The user's choice (1 Dec 2026): a required 'AI Policy for Application' (Anthropic on Greenhouse) is agreed to when the
+    user allows the terms, like a privacy policy; an arbitration agreement never; nor a statement that the answers were
+    written without AI (the app's short message is written by AI)."""
+    pw_api = pytest.importorskip("playwright.sync_api")
+    from jobfinder import apply as A
+    (tmp_path / "f.html").write_text("""<html><head><meta charset="utf-8"></head><body><h1>Apply</h1><form>
+<label for=fn>First Name *</label><input id=fn required><label for=ln>Last Name *</label><input id=ln required>
+<label for=em>Email *</label><input id=em type=email required>
+<label for=ai>AI Policy for Application *</label><select id=ai required><option value="">Select...</option><option>Yes</option><option>No</option></select>
+<fieldset><legend>Our AI policy: I have read it *</legend><label><input type=radio name=aip value=y required> Yes</label>
+<label><input type=radio name=aip value=n> No</label></fieldset>
+<label for=ar>Agreement to Arbitrate *</label><select id=ar required><option value="">Select...</option><option>Yes</option><option>No</option></select>
+<label for=wo>Have you answered all required questions yourself, without using AI-generated responses? *</label>
+<select id=wo required><option value="">Select...</option><option>Yes</option><option>No</option></select>
+<button type=submit>Submit application</button></form></body></html>""", encoding="utf-8")
+    with pw_api.sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            page = br.new_page()
+            page.goto((tmp_path / "f.html").as_uri())
+            page, st = A.drive(page, _job(allow_terms=True), lambda m: None, accounts_path=tmp_path / "a.json")
+            assert st["state"] == "filled", st
+            assert page.locator("#ai").input_value() == "Yes" and page.locator("input[name=aip][value=y]").is_checked()
+            assert page.locator("#ar").input_value() == "" and page.locator("#wo").input_value() == ""
+        finally:
+            br.close()

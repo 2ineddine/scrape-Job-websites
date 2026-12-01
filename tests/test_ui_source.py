@@ -114,3 +114,18 @@ def test_an_offer_asked_while_another_fills_is_queued_and_the_page_is_never_bloc
     assert "WINDOW.cancel(uid)" in fns["_fill_queue"] and "WINDOW.forget(" in fns["_fill_queue"]
     assert "open_anyway()" in fns["_fill_queue"]
     assert 'disabled=stt.get("state") == "queued"' in fns["_apply_controls"]
+
+
+
+def test_settings_have_the_ai_modes_and_an_api_keys_section():
+    """The user's request (1 Dec 2026): a section where a user adds and saves API keys (a paid one too); the free tiers with
+    automatic switching stay the default, 'My paid models first' puts a paying user's models before them."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert '"paid_first"' in fns["settings_ai"] and 'c["paid_models"]' in fns["settings_ai"] and "settings_keys()" in fns["settings_ai"]
+    assert "save_key(name, key)" in fns["settings_keys"] and "delete_key(name)" in fns["settings_keys"]
+    assert "llm.list_models(prov, c, {prov: k})" in fns["settings_keys"]  # each key tested on its own
+    assert 'type="password"' in fns["settings_keys"]
+    from jobfinder.config import CONFIG_DEFAULT
+    assert CONFIG_DEFAULT["ai_mode"] == "free" and CONFIG_DEFAULT["auto_models"] and CONFIG_DEFAULT["paid_models"] == []

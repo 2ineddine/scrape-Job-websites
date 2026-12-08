@@ -451,6 +451,12 @@ def _todo_blocked(why, respect_robots):
         return "Add the company's own career site instead (<company>.welcomekit.co, or jobs.stationf.co/companies/...)"
     if "workday" in w:
         return "Workday limits repeated reading for some hours: it is read again at the next scan"
+    if "not signed in to linkedin" in w:
+        return "Open linkedin.com in the app's browser and sign in once yourself, then scan again"
+    if "security check" in w and "linkedin" in w:
+        return "Pass LinkedIn's security check yourself in the app's browser (the app never does), then scan again"
+    if "refused the reading for now" in w:
+        return "LinkedIn and Indeed limit reading for a while: they are read again at the next scan"
     if "linkedin" in w or "indeed" in w or "apec" in w:
         return "Add the companies' own career pages instead"
     return ("The website refuses automated reading (anti-bot page, login or captcha): add the company's page on an open "

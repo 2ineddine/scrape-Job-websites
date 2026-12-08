@@ -1,0 +1,433 @@
+"""boards.py - LinkedIn and Indeed with the profile's keywords, two optional built-in searches (off by default; the user's
+choice, 7 Dec 2026, for personal use: their terms forbid automated reading, the user takes that responsibility).
+
+- 'LinkedIn & Indeed (JobSpy)': the open-source JobSpy library (MIT), without any account: LinkedIn's public guest job
+  search and Indeed. Only its LinkedIn and Indeed readers are used: they send plain requests (its readers that imitate a
+  browser's network fingerprint, Glassdoor or ZipRecruiter, never are), no proxy, at JobSpy's own pace (3-7 s a page).
+- 'LinkedIn (your account)': LinkedIn's job search in the app's own browser, where the user signed in to LinkedIn himself
+  (the app never types or keeps the LinkedIn password). An ordinary browser, never one disguised against bot detection.
+
+Both read little (a few pages per keyword, a few dozen offers a scan, at a calm pace) and stop at the first refusal, security
+check or captcha, which they report and never get around. Their offers go through the same date / France / title filters
+and AI analysis as every other website's, and the same offer found on the company's own site is merged with it."""
+from __future__ import annotations
+
+import re
+import time
+from urllib.parse import urlencode
+
+from .adapters import Page, _date, _raw, worth_opening
+from .config import PRESET_DAYS
+from .web import AccessError, normalize_url
+
+JOBSPY_URL = "https://www.linkedin.com/jobs/"  # the built-in search's address (its own reader, never this page itself)
+JOBSPY_LABEL, JOBSPY_ORIGIN = "LinkedIn & Indeed (JobSpy)", "LinkedIn and Indeed searched with your keywords (JobSpy)"
+LI_ACCOUNT_URL = "https://www.linkedin.com/jobs/search/"
+LI_ACCOUNT_LABEL, LI_ACCOUNT_ORIGIN = "LinkedIn (your account)", "LinkedIn searched with your keywords, signed in"
+LI_BASE = "https://www.linkedin.com"
+
+# how much each search reads in one scan (a few dozen offers: what keeps an account and an address out of trouble)
+MAX_KEYWORDS, PER_KEYWORD, DETAILS_PER_KEYWORD = 8, 25, 10
+LI_KEYWORDS, LI_PAGES, LI_DETAILS, LI_PAUSE = 6, 2, 40, 5.0
+
+
+def keywords(cfg, n) -> list[str]:
+    """The profile's keywords, each once, the first n."""
+    words = (cfg.get("_profile") or {}).get("keywords") or []
+    return list(dict.fromkeys(w.strip() for w in words if len(w.strip()) >= 2))[:n]
+
+
+def hours(cfg):
+    """The date range in hours for the boards' own date filter (None: 'All dates' or a custom range, filtered after)."""
+    days = PRESET_DAYS.get(cfg.get("date_preset", "Last 30 days"))
+    return days * 24 if days else None
+
+
+def place(cfg) -> str:
+    return (cfg.get("boards_location") or "France").strip() or "France"
+
+
+def _blocked(error: str) -> bool:
+    return bool(re.search(r"\b(?:403|429|999)\b|blocked|captcha|checkpoint|challenge|authwall", error or "", re.I))
+
+
+# --------------------------------------------------------------------------- JobSpy: LinkedIn (guest) and Indeed
+def _jobspy(site, term, cfg, n):
+    """One JobSpy search. -> (its scraper, the offers found). Its error, when it stopped on one: scraper.error."""
+    from jobspy.indeed import Indeed
+    from jobspy.linkedin import LinkedIn
+    from jobspy.model import Country, DescriptionFormat, ScraperInput, Site
+    where = place(cfg)
+    inp = ScraperInput(site_name=[Site(site)], search_term=term, country_indeed=Country.FRANCE, results_wanted=n,
+                       hours_old=hours(cfg), description_format=DescriptionFormat.PLAIN,
+                       location=None if site == "indeed" and where.lower() == "france" else where)
+    sc = {"linkedin": LinkedIn, "indeed": Indeed}[site]()
+    return sc, sc.scrape(inp)
+
+
+def _raw_of(p, site) -> dict:
+    """A JobSpy offer in the app's own form."""
+    where = p.location.display_location() if p.location else ""
+    kinds = ", ".join(getattr(k, "value", str(k)) for k in (p.job_type or []))
+    return _raw(p.title or "", p.job_url, employer=p.company or "", location=where, description=p.description or "",
+                apply_url=p.job_url_direct or p.job_url, employment_type=kinds, remote_hint=p.is_remote or None,
+                country_hint="France" if re.search(r"france", where, re.I) else None, conf=0.8, provenance=f"jobspy-{site}",
+                **_date(p.date_posted.isoformat() if p.date_posted else "", f"{site} date posted", cap=0.8))
+
+
+def crawl_jobspy(f, url, cfg, known, st, run=_jobspy):
+    """LinkedIn and Indeed searched with the profile's keywords through JobSpy (no account). A board that refuses (HTTP
+    403 / 429, 'blocked') is left for the rest of this scan, never asked again in it. On LinkedIn, an offer's description
+    is read only when its date and title may be wanted (worth_opening), DETAILS_PER_KEYWORD at most per keyword."""
+    words = keywords(cfg, MAX_KEYWORDS)
+    if not words:
+        raise ConnectionError("no keyword in the search profile: nothing to search on LinkedIn and Indeed")
+    f.note(f"JobSpy: LinkedIn and Indeed searched for {len(words)} keywords of the profile, in {place(cfg)}, "
+           f"{PER_KEYWORD} offers each at most (no account, no proxy)")
+    seen, stopped, found = set(known), {}, 0
+    for w in words:
+        for site in ("linkedin", "indeed"):
+            if site in stopped:
+                continue
+            if st.deadline and time.time() > st.deadline:
+                f.note("JobSpy: the time for this search is up")
+                st.details_capped = True
+                return
+            try:
+                sc, posts = run(site, w, cfg, PER_KEYWORD)
+            except Exception as e:  # noqa: BLE001 - one board's failure never stops the other
+                sc, posts = None, []
+                err = str(e)
+            else:
+                err = getattr(sc, "error", "") or ""
+            jobs, opened = [], 0
+            for p in posts:
+                raw = _raw_of(p, site)
+                if not raw["url"] or normalize_url(raw["url"]) in seen:
+                    continue
+                seen.add(normalize_url(raw["url"]))
+                if site == "linkedin" and sc is not None and not raw["description"] and opened < DETAILS_PER_KEYWORD \
+                        and not stopped.get(site) and worth_opening(cfg, raw):
+                    opened += 1
+                    try:
+                        time.sleep(4)  # JobSpy's own pace between LinkedIn pages
+                        d = sc._fetch_details(p.id.split("-")[-1] if p.id else raw["url"].rstrip("/").rsplit("/", 1)[-1])
+                    except Exception:  # noqa: BLE001
+                        d = {}
+                    raw["description"] = d.get("description") or ""
+                    if _blocked(" ".join(getattr(sc, "warnings", [])[-1:])):
+                        stopped[site] = "it refused the offers' pages"
+                jobs.append(raw)
+            found += len(jobs)
+            yield Page(f"{site}:{w}", url, jobs, ordered=False)
+            if err:
+                if _blocked(err):
+                    stopped[site] = err[:120]
+                    f.note(f"JobSpy: {site.title()} refuses more reading for now ({err[:80]}): left for the rest of this "
+                           "scan, never got around")
+                else:
+                    f.note(f"JobSpy {site} '{w}': {err[:100]}")
+    f.note(f"JobSpy: {found} offers of LinkedIn and Indeed" + (f"; stopped: {', '.join(stopped)}" if stopped else ""))
+    if not found and len(stopped) == 2:
+        raise AccessError("access_restricted: LinkedIn and Indeed refused the reading for now (" +
+                          "; ".join(f"{k}: {v}" for k, v in stopped.items())[:200] + "), never got around")
+
+
+# --------------------------------------------------------------------------- LinkedIn signed in, in the app's browser
+# the cards of a search's results, whatever LinkedIn's layout: every link to an offer, with its card's lines of text
+_CARDS_JS = r"""() => { const out = [], seen = new Set();
+  for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
+    const m = a.href.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d{6,})/); if (!m || seen.has(m[1])) continue; seen.add(m[1]);
+    const card = a.closest('li, [data-job-id], [data-occludable-job-id], .job-card-container, .base-card') || a.parentElement;
+    const t = card.querySelector('time');
+    out.push({id: m[1], title: (a.getAttribute('aria-label') || a.innerText || '').split('\n')[0].trim(),
+              lines: (card.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 10),
+              time: t ? (t.getAttribute('datetime') || t.innerText || '') : ''}); }
+  return out; }"""
+_DETAILS_JS = r"""() => { const q = s => document.querySelector(s);
+  const d = q('#job-details') || q('.jobs-description__content') || q('.jobs-box__html-content') || q('.show-more-less-html__markup');
+  const top = q('.job-details-jobs-unified-top-card__primary-description-container') || q('.jobs-unified-top-card') ||
+              q('.topcard__flavor-row') || q('main');
+  return {description: d ? d.innerText.trim() : '', top: top ? top.innerText.slice(0, 400) : ''}; }"""
+_NOT_A_FACT = re.compile(r"^(?:promoted|promu|easy apply|candidature simplifi|with verification|avec v[ée]rification|"
+                         r"actively recruiting|recrutement actif|viewed|vu\b|applied|\d+ (?:applicants|candidats))", re.I)
+_AGO = re.compile(r"(?:il y a|reposted|republi[ée]e?)?\s*\d+\s*(?:minutes?|hours?|heures?|days?|jours?|weeks?|semaines?|"
+                  r"months?|mois)\s*(?:ago)?|\b(?:today|aujourd.hui|yesterday|hier)\b", re.I)
+
+
+def li_state(url: str, text: str) -> str:
+    """What LinkedIn shows the app's browser: 'signed_out' (its sign-in or join page), 'check' (a security check, a
+    captcha, 'unusual activity'), else 'ok'."""
+    u, t = (url or "").lower(), (text or "")[:3000]
+    if re.search(r"/checkpoint/|/challenge|captcha", u) or re.search(
+            r"security check|v[ée]rification de s[ée]curit[ée]|unusual activity|activit[ée] inhabituelle|"
+            r"let.s do a quick security check|prove you.re not a robot|n.[êe]tes pas un robot", t, re.I):
+        return "check"
+    if re.search(r"/(?:login|uas/login|signup|authwall)\b", u) or re.search(
+            r"^\s*(?:sign in|s.identifier|join linkedin|rejoindre linkedin)\b", t, re.I | re.M) and "/jobs/" not in u:
+        return "signed_out"
+    return "ok"
+
+
+def card_raw(c: dict) -> dict:
+    """A results card ({id, title, lines, time}) -> the app's offer: its title, company and place from the card's lines."""
+    title = re.sub(r"\s+(?:with verification|avec vérification)$", "", c.get("title") or "", flags=re.I).strip()
+    facts = [x for x in c.get("lines") or [] if x and x != title and not x.startswith(title) and not _NOT_A_FACT.match(x)
+             and not _AGO.fullmatch(x.strip())]
+    when = c.get("time") or next((x for x in c.get("lines") or [] if _AGO.search(x)), "")
+    return _raw(title, f"{LI_BASE}/jobs/view/{c['id']}", employer=facts[0] if facts else "",
+                location=facts[1] if len(facts) > 1 else "", conf=0.75, provenance="linkedin-account",
+                **_date(when, "linkedin card", cap=0.7))
+
+
+def _browser_page(pw):
+    """A page in the app's own browser (where the user signed in to LinkedIn), in a minimized window of its own: the
+    reading never takes the user's screen. -> (browser, page)."""
+    from . import apply as A
+    if not A.start_app_browser(pw.chromium.executable_path, A.APP_URL, A.PROFILE_DIR):
+        raise ConnectionError("the app's browser did not start")
+    br = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{A.CDP_PORT}")
+    ctx = br.contexts[0] if br.contexts else br.new_context()
+    try:
+        cdp = br.new_browser_cdp_session()
+        with ctx.expect_page(lambda p: p.url in ("", "about:blank"), timeout=15000) as info:
+            cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True, "background": True,
+                                              "windowState": "minimized"})
+        return br, info.value
+    except Exception:
+        return br, ctx.new_page()
+
+
+# --------------------------------------------------------------------------- linkedin-jobs-scraper, on the app's browser
+LIJS_PER_KEYWORD, LIJS_PACE = 15, 5.0  # offers read per keyword (each one's details too), seconds between offers
+_LIJS_TIME = {1: "DAY", 3: "WEEK", 7: "WEEK", 14: "MONTH", 30: "MONTH"}
+
+
+class LinkedInRefused(Exception):
+    """LinkedIn refused the reading (HTTP 429, a security check): stopped at once, never got around."""
+
+
+def _lijs():
+    """The linkedin-jobs-scraper package (MIT, spinlud), on the app's ordinary Playwright: its 'patchright' (a Playwright
+    patched against bot detection) is never installed nor used - the package names it in one module, and plain Playwright
+    keeps its API. -> the package's scraper class run in the app's own browser, or None when it is not installed."""
+    import sys
+    try:
+        import playwright
+        import playwright.async_api
+        if "patchright" not in sys.modules:
+            sys.modules["patchright"], sys.modules["patchright.async_api"] = playwright, playwright.async_api
+        from linkedin_jobs_scraper import LinkedinScraper
+        from linkedin_jobs_scraper.exceptions import CallbackException
+        from linkedin_jobs_scraper.strategies import authenticated_strategy as strategy
+    except Exception:  # noqa: BLE001 - not installed: the app's own reader
+        return None
+    from contextlib import asynccontextmanager
+    strategy.THROTTLE_BACKOFF_DELAYS = ()  # a 429 is never asked again: the first refusal stops the reading
+
+    class Stop(CallbackException):
+        pass
+
+    def refused(self, tag):  # the package's own 'slow down' on a 429: here, stop
+        raise Stop("LinkedIn answered 429 (too many requests)")
+    strategy.AuthenticatedStrategy._slow_down = refused
+
+    class AppBrowserScraper(LinkedinScraper):
+        """The package's reading of LinkedIn in the app's own browser, where the user signed in himself: an ordinary
+        Chromium, never the package's own browser (its masked User-Agent, its hidden navigator.webdriver)."""
+
+        @asynccontextmanager
+        async def _browser(self):
+            from playwright.async_api import async_playwright
+            from . import apply as A
+            async with async_playwright() as pw:
+                if not A.start_app_browser(pw.chromium.executable_path, A.APP_URL, A.PROFILE_DIR):
+                    raise ConnectionError("the app's browser did not start")
+                br = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{A.CDP_PORT}")
+                ctx = br.contexts[0] if br.contexts else await br.new_context()
+                try:
+                    cdp = await br.new_browser_cdp_session()
+                    async with ctx.expect_page(lambda p: p.url in ("", "about:blank"), timeout=15000) as info:
+                        await cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True, "background": True,
+                                                                "windowState": "minimized"})
+                    page = await info.value
+                except Exception:  # noqa: BLE001
+                    page = await ctx.new_page()
+                try:
+                    yield page
+                finally:
+                    try:
+                        await page.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await br.close()  # (connected: only disconnected, the browser and its tabs stay open)
+    AppBrowserScraper.Stop = Stop
+    return AppBrowserScraper
+
+
+def _lijs_raw(d) -> dict:
+    """One offer of linkedin-jobs-scraper (its EventData) in the app's own form."""
+    jid = d.job_id or re.search(r"/jobs/view/(?:[^/?#]*-)?(\d+)", d.link or "").group(1)
+    return _raw(d.title or "", f"{LI_BASE}/jobs/view/{jid}", employer=d.company or "", location=d.place or "",
+                description=d.description or "", apply_url=d.apply_link or f"{LI_BASE}/jobs/view/{jid}", conf=0.8,
+                provenance="linkedin-jobs-scraper", **_date(d.date or d.date_text or "", "linkedin date", cap=0.8))
+
+
+def crawl_linkedin_lijs(f, url, cfg, known, st, cls=None):
+    """LinkedIn signed in, read by linkedin-jobs-scraper in the app's browser: the profile's keywords (LI_KEYWORDS at most),
+    LIJS_PER_KEYWORD offers each, newest first, in the date range and the chosen place, a fixed LIJS_PACE s between offers
+    (its own 'adaptive' pace, faster after a calm while, is off). The first 429, a missing session or a security check
+    stops it at once. -> raises LookupError when the package is not installed or does not understand LinkedIn's page (the
+    app's own reader takes over)."""
+    cls = cls or _lijs()
+    if cls is None:
+        raise LookupError("linkedin-jobs-scraper is not installed")
+    from linkedin_jobs_scraper.events import Events
+    from linkedin_jobs_scraper.exceptions import InvalidCookieException, PageStructureError
+    from linkedin_jobs_scraper.filters import TimeFilters
+    from linkedin_jobs_scraper.query import Query, QueryFilters, QueryOptions
+    words = keywords(cfg, LI_KEYWORDS)
+    if not words:
+        raise ConnectionError("no keyword in the search profile: nothing to search on LinkedIn")
+    days = PRESET_DAYS.get(cfg.get("date_preset", "Last 30 days"))
+    when = getattr(TimeFilters, _LIJS_TIME.get(days, "ANY"))
+    from . import apply as A
+    sc = cls(headless=False, slow_mo=LIJS_PACE, adaptive_slow_mo=False, chrome_user_data_dir=str(A.PROFILE_DIR))
+    got, errors = [], []
+    sc.on(Events.DATA, lambda d: got.append(d))
+    sc.on(Events.ERROR, lambda e: errors.append(str(e)[:300]))
+    sc.on(Events.INVALID_SESSION, lambda: errors.append("INVALID_SESSION"))
+    queries = [Query(query=w, options=QueryOptions(locations=[place(cfg)], limit=LIJS_PER_KEYWORD, apply_link=True,
+                                                   filters=QueryFilters(time=when))) for w in words]
+    f.note(f"LinkedIn (your account, linkedin-jobs-scraper): {len(words)} keywords in {place(cfg)}, {LIJS_PER_KEYWORD} "
+           f"offers each at most, one every {LIJS_PACE:.0f} s, in the app's own browser")
+    try:
+        sc.run(queries)
+    except cls.Stop as e:
+        f.note(f"LinkedIn refuses more reading for now ({e}): stopped for this scan, never got around")
+        if not got:
+            raise AccessError(f"access_restricted: LinkedIn refused the reading for now ({e}), never got around")
+    except InvalidCookieException as e:
+        raise AccessError("access_restricted: not signed in to LinkedIn in the app's browser. Open linkedin.com in the "
+                          "app's browser and sign in once yourself (the app never types your LinkedIn password), then "
+                          f"scan again ({str(e)[:80]})")
+    except PageStructureError as e:
+        if not got:
+            raise LookupError(f"linkedin-jobs-scraper does not understand LinkedIn's page: {str(e)[:120]}")
+    if any(li_state("", x) == "check" or re.search(r"checkpoint|captcha|security", x, re.I) for x in errors):
+        raise AccessError("access_restricted: LinkedIn asks for a security check (or a captcha): the reading stopped, "
+                          "never got around. Pass it yourself in the app's browser before the next scan")
+    if not got and "INVALID_SESSION" in errors:
+        raise AccessError("access_restricted: not signed in to LinkedIn in the app's browser: sign in once yourself, "
+                          "then scan again")
+    seen, jobs = set(known), []
+    for d in got:
+        try:
+            raw = _lijs_raw(d)
+        except Exception:  # noqa: BLE001 - an offer without its address
+            continue
+        if normalize_url(raw["url"]) not in seen:
+            seen.add(normalize_url(raw["url"]))
+            jobs.append(raw)
+    f.note(f"LinkedIn (linkedin-jobs-scraper): {len(jobs)} offers" + (f"; {len(errors)} errors" if errors else ""))
+    yield Page("lijs", url, jobs, ordered=False)
+
+
+def crawl_linkedin_account(f, url, cfg, known, st, open_page=None):
+    """LinkedIn signed in, in the app's browser: linkedin-jobs-scraper first (the user's choice, 7 Dec 2026); the app's own
+    reader (_linkedin_own) when the package is missing or does not understand LinkedIn's page."""
+    if open_page is None:
+        try:
+            yield from crawl_linkedin_lijs(f, url, cfg, known, st)
+            return
+        except LookupError as e:
+            f.note(f"{e}: the app's own LinkedIn reader takes over")
+    yield from _linkedin_own(f, url, cfg, known, st, open_page or _browser_page)
+
+
+def _linkedin_own(f, url, cfg, known, st, open_page=_browser_page):
+    """LinkedIn's job search, signed in, in the app's browser: each keyword of the profile (LI_KEYWORDS at most), newest
+    first, in the date range, LI_PAGES pages each; an offer's own page (its description and date) only when its title
+    may be wanted, LI_DETAILS at most a scan. LI_PAUSE seconds between pages. Signed out: said, nothing read. A security
+    check or a captcha: stopped at once and said, never got around."""
+    from playwright.sync_api import sync_playwright
+    words = keywords(cfg, LI_KEYWORDS)
+    if not words:
+        raise ConnectionError("no keyword in the search profile: nothing to search on LinkedIn")
+    f.note(f"LinkedIn (your account): {len(words)} keywords in {place(cfg)}, {LI_PAGES} pages each at most, one page every "
+           f"{LI_PAUSE:.0f} s")
+    seen, opened, found = set(known), 0, 0
+    with sync_playwright() as pw:
+        br, page = open_page(pw)
+        try:
+            for w in words:
+                for n in range(LI_PAGES):
+                    if st.deadline and time.time() > st.deadline:
+                        st.details_capped = True
+                        return
+                    q = {"keywords": w, "location": place(cfg), "sortBy": "DD", "start": 25 * n}
+                    if hours(cfg):
+                        q["f_TPR"] = f"r{hours(cfg) * 3600}"
+                    page.goto(f"{LI_BASE}/jobs/search/?" + urlencode(q), wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(int(LI_PAUSE * 1000))
+                    state = li_state(page.url, page.evaluate("() => document.body ? document.body.innerText : ''"))
+                    if state == "signed_out":
+                        raise AccessError("access_restricted: not signed in to LinkedIn in the app's browser. Open "
+                                          "linkedin.com in the app's browser and sign in once yourself (the app never types "
+                                          "your LinkedIn password), then scan again")
+                    if state == "check":
+                        raise AccessError("access_restricted: LinkedIn asks for a security check (or a captcha): the "
+                                          "reading stopped at once, never got around. Pass it yourself in the app's browser "
+                                          "before the next scan")
+                    for _ in range(4):  # the results list loads its cards as it scrolls
+                        page.evaluate("() => { const l = document.querySelector('.jobs-search-results-list, "
+                                      ".scaffold-layout__list > div, main'); (l || document.scrollingElement).scrollBy(0, 2500); }")
+                        page.wait_for_timeout(700)
+                    cards = page.evaluate(_CARDS_JS)
+                    jobs = []
+                    for c in cards:
+                        raw = card_raw(c)
+                        if normalize_url(raw["url"]) in seen:
+                            continue
+                        seen.add(normalize_url(raw["url"]))
+                        if opened < LI_DETAILS and worth_opening(cfg, raw):
+                            opened += 1
+                            page.goto(raw["url"], wait_until="domcontentloaded", timeout=45000)
+                            page.wait_for_timeout(int(LI_PAUSE * 1000))
+                            if li_state(page.url, page.evaluate("() => document.body ? document.body.innerText : ''")) == "check":
+                                raise AccessError("access_restricted: LinkedIn asks for a security check: the reading "
+                                                  "stopped at once, never got around")
+                            d = page.evaluate(_DETAILS_JS)
+                            raw["description"] = d.get("description") or ""
+                            if not raw["date"] and _AGO.search(d.get("top") or ""):
+                                raw.update(_date(_AGO.search(d["top"]).group(0), "linkedin offer page", cap=0.7))
+                        jobs.append(raw)
+                    found += len(jobs)
+                    yield Page(f"li:{w}:{n}", url, jobs, ordered=False)
+                    if len(cards) < 20:  # the last page of this keyword's results
+                        break
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+            try:
+                br.close()  # (connected to the app's browser: only disconnected, the browser stays open)
+            except Exception:
+                pass
+    f.note(f"LinkedIn (your account): {found} offers, {opened} offer pages opened")
+
+
+def open_linkedin_signin() -> bool:
+    """LinkedIn's sign-in page opened in a tab of the app's own browser (started when it is not), for the user to sign in
+    once himself: the app never types or keeps the LinkedIn password. -> True once the tab is asked for."""
+    import urllib.request
+    from playwright.sync_api import sync_playwright
+    from . import apply as A
+    with sync_playwright() as pw:
+        exe = pw.chromium.executable_path
+    if not A.start_app_browser(exe, A.APP_URL, A.PROFILE_DIR):
+        return False
+    req = urllib.request.Request(f"http://127.0.0.1:{A.CDP_PORT}/json/new?{LI_BASE}/login", method="PUT")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.status == 200

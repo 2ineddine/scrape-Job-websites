@@ -35,6 +35,9 @@ CONFIG_DEFAULT = {
     # 'free': the free tiers' ladder, switching automatically (a billed model last); 'paid_first': the user's paid models
     # (paid_models: [[provider, model]]) first, the free ladder as their backup
     "ai_mode": "free", "paid_models": [],
+    # LinkedIn & Indeed with the profile's keywords (boards.py): on by default (the user's choice, 8 Dec 2026, for personal
+    # use and on their own responsibility); each can be switched off on the Search page
+    "jobspy": True, "linkedin_account": True, "boards_location": "France",
     "model": {"provider": "ollama", "model": "llama3.1"},  # the one model when automatic switching is off, else the last resort
     "providers": {
         "ollama": {"base_url": "http://localhost:11434"},
@@ -124,15 +127,19 @@ _kw = PROFILE_DEFAULT["keywords"]
 _KEYWORDS_ADDED[3] = _kw[_kw.index("deploiement de modeles") + 1:]
 
 
-SETTINGS_REV = 2  # kept OUT of CONFIG_DEFAULT: saved settings are merged with the defaults before upgrade_config reads it
+SETTINGS_REV = 3  # kept OUT of CONFIG_DEFAULT: saved settings are merged with the defaults before upgrade_config reads it
 
 
 def upgrade_config(cfg: dict) -> tuple[dict, bool]:
     """Settings saved by an older version: 'respect_robots' was a fixed value written into every saved config, never the
     user's choice; from revision 2 it is a setting, off by default. -> (config, changed)"""
-    if int(cfg.get("settings_rev") or 1) >= SETTINGS_REV:
+    rev = int(cfg.get("settings_rev") or 1)
+    if rev >= SETTINGS_REV:
         return cfg, False
-    return {**cfg, "respect_robots": CONFIG_DEFAULT["respect_robots"], "settings_rev": SETTINGS_REV}, True
+    if rev < 2:
+        cfg = {**cfg, "respect_robots": CONFIG_DEFAULT["respect_robots"]}
+    # revision 3 (8 Dec 2026, the user's choice): LinkedIn and Indeed searched by default, settings saved before included
+    return {**cfg, "jobspy": True, "linkedin_account": True, "settings_rev": SETTINGS_REV}, True
 
 
 def upgrade_profile(profile: dict) -> tuple[dict, bool]:

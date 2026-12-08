@@ -9,6 +9,10 @@ pydantic>=2.7
 PyMuPDF>=1.24
 playwright>=1.45
 anthropic>=2.10  # 'Open and fill': reads a page the rules do not know, once (only with an Anthropic key)
+python-jobspy>=1.5,<2  # optional LinkedIn & Indeed search (off by default; boards.py)
+# optional, LinkedIn with your account (boards.py), installed WITHOUT its dependencies so that its 'patchright'
+# (a Playwright patched against bot detection) never is - the app runs it on its ordinary Playwright:
+#   pip install --no-deps linkedin-jobs-scraper==10.0.3
 
 # development (tests)
 pytest>=8.0

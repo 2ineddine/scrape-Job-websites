@@ -470,6 +470,37 @@ def step_analysis(running, n):
             help="Reads Hellowork's open page of each keyword of the search profile (its 20 newest offers in France: Hellowork "
                  "does not let robots read its search or its next pages). The offers go through the same filters, the "
                  "date range first. Company pages on Hellowork are read when their address is in a website file.")
+        b1, b2 = st.columns(2)
+        c["jobspy"] = b1.checkbox(
+            "Also search LinkedIn and Indeed with my keywords", value=bool(c.get("jobspy", True)), disabled=running,
+            help="JobSpy (open source, no account): LinkedIn's public job search and Indeed, for the profile's keywords "
+                 "(8 at most, 25 offers each), in the date range. Plain requests at a calm pace, no proxy; a site that "
+                 "refuses is left until the next scan.")
+        c["linkedin_account"] = b2.checkbox(
+            "Also read LinkedIn with my account", value=bool(c.get("linkedin_account", True)), disabled=running,
+            help="LinkedIn's job search in the app's own browser, where you signed in to LinkedIn yourself (the app "
+                 "never types or keeps your LinkedIn password): 6 keywords, 2 pages each, 40 offer pages a scan at "
+                 "most, one page every 5 s, in a minimized window.")
+        if c["jobspy"] or c["linkedin_account"]:
+            places = ["France", "Île-de-France", "Paris"]
+            c["boards_location"] = st.selectbox("LinkedIn and Indeed: where", places,
+                                                places.index(c.get("boards_location", "France"))
+                                                if c.get("boards_location", "France") in places else 0, disabled=running)
+            st.caption("LinkedIn's and Indeed's terms forbid automated reading: your choice and your responsibility. The "
+                       "app reads little and slowly, stops at the first refusal, security check or captcha, and never "
+                       "gets around one (no disguised browser, no proxy, no other account).")
+        if c["linkedin_account"]:
+            if st.button("Sign in to LinkedIn in the app's browser", icon=":material/login:", disabled=running,
+                         help="Opens LinkedIn's sign-in page in the app's own browser: sign in there yourself, once"):
+                try:
+                    from jobfinder.boards import open_linkedin_signin
+                    if open_linkedin_signin():
+                        st.success("LinkedIn's sign-in page is open in the app's browser: sign in there, then start the "
+                                   "scan.")
+                    else:
+                        st.error("The app's browser did not start: try again in a moment.")
+                except Exception as e:
+                    st.error(f"The app's browser could not open LinkedIn: {str(e)[:150]}")
         m = c["model"]
         first = llm.model_chain(c, KEYS)[0]
         st.caption((f"AI models: starts with **{first[0]} / {first[1]}** and switches when a limit is reached — see Settings. "

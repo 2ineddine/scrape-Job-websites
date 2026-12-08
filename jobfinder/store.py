@@ -361,21 +361,28 @@ def company_from_url(url: str) -> str:
 
 
 def keyword_sources(s, cfg) -> list[int]:
-    """The built-in searches of this scan: Hellowork with the profile's keywords when the setting is on (-> its source id).
-    Added at Start, after the website files (loading a file replaces every source); removed when the setting is off."""
+    """The built-in searches of this scan, each when its setting is on (-> their source ids): Hellowork with the profile's
+    keywords, LinkedIn & Indeed through JobSpy and LinkedIn signed in (all on by default). Added at
+    Start, after the website files (loading a file replaces every source); removed when their setting is off."""
+    from .boards import JOBSPY_LABEL, JOBSPY_ORIGIN, JOBSPY_URL, LI_ACCOUNT_LABEL, LI_ACCOUNT_ORIGIN, LI_ACCOUNT_URL
     from .config import HW_KEYWORDS_LABEL, HW_KEYWORDS_ORIGIN, HW_KEYWORDS_URL
-    src = s.query(Source).filter_by(url=HW_KEYWORDS_URL).first()
-    if not cfg.get("hellowork_keywords", True):
-        if src is not None and src.origin == HW_KEYWORDS_ORIGIN:
-            s.query(Job).filter_by(source_id=src.id).delete()
-            s.delete(src)
+    ids = []
+    for url, label, origin, on in ((HW_KEYWORDS_URL, HW_KEYWORDS_LABEL, HW_KEYWORDS_ORIGIN, cfg.get("hellowork_keywords", True)),
+                                   (JOBSPY_URL, JOBSPY_LABEL, JOBSPY_ORIGIN, cfg.get("jobspy", True)),
+                                   (LI_ACCOUNT_URL, LI_ACCOUNT_LABEL, LI_ACCOUNT_ORIGIN, cfg.get("linkedin_account", True))):
+        src = s.query(Source).filter_by(url=url).first()
+        if not on:
+            if src is not None and src.origin == origin:
+                s.query(Job).filter_by(source_id=src.id).delete()
+                s.delete(src)
+                s.commit()
+            continue
+        if src is None:
+            src = Source(url=url, label=label, platform="", origin=origin, last_error="")
+            s.add(src)
             s.commit()
-        return []
-    if src is None:
-        src = Source(url=HW_KEYWORDS_URL, label=HW_KEYWORDS_LABEL, platform="", origin=HW_KEYWORDS_ORIGIN, last_error="")
-        s.add(src)
-        s.commit()
-    return [src.id]
+        ids.append(src.id)
+    return ids
 
 
 def add_sources(s, urls: list[str], origins: dict | None = None):

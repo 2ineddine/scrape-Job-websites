@@ -21,6 +21,7 @@ from .classify import classify_location, is_boilerplate_title, location_from_tex
 from .sitefilters import filtered_url, own_date_filter, with_own_filters
 from .dates import _UPDATE_WORDS, _dayfirst, parse_date, text_publication_date
 from .config import HW_KEYWORDS_URL, utcnow
+from .boards import JOBSPY_URL, LI_ACCOUNT_URL, crawl_jobspy, crawl_linkedin_account
 from .urlclean import JOB_BOARDS, is_job_board
 from .web import PARSER, SCAN_BROWSERS, UA, AccessError, RobotsRefused, browser_guard, check_url, norm, normalize_url, syntactic_ok
 
@@ -1583,6 +1584,14 @@ def _crawl_source(f, url, cfg, known, st):
             raise AccessError(f"access_restricted: {_WTTJ_WHY}")
         f.note(f"Welcome to the Jungle page: reading the company's own career site on the same platform ({alt})")
         url, host = alt, urlparse(alt).hostname
+    if normalize_url(url) == normalize_url(JOBSPY_URL):  # LinkedIn & Indeed with the profile's keywords (JobSpy, no account)
+        st.platform = "jobspy (linkedin, indeed)"
+        yield from crawl_jobspy(f, url, cfg, known, st)
+        return
+    if normalize_url(url) == normalize_url(LI_ACCOUNT_URL):  # LinkedIn signed in, in the app's browser
+        st.platform = "linkedin (your account)"
+        yield from crawl_linkedin_account(f, url, cfg, known, st)
+        return
     for k, why in _UNSUPPORTED.items():
         if k in host:
             raise AccessError(f"access_restricted: {why}")

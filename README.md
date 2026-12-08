@@ -290,14 +290,30 @@ stateDiagram-v2
 - **Light on memory** (a 7.5 GB PC, the browser and editor open): at most 2 browsers read websites at once, the AI
   browser reader included, plus 1 for job pages, started afresh every 40 pages. In the 26 Nov 2026 test a full scan
   used 1 to 1.7 GB, more for a moment on very heavy pages.
-- **422 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
+- **427 automated tests** (`python -m pytest -q`), each bug found in real scans pinned by its own test.
 
 ## Responsible use
 
 - The app identifies itself, reads **at most one page per second per server**, and **never gets around an anti-bot
   page, a login or a captcha**: such a website is reported as blocked, with what to do instead.
 - **Respect robots.txt** is a setting. Turn it on unless you have each website's permission to read the pages its
-  robots.txt closes. Sites such as LinkedIn, Indeed or Apec are not read.
+  robots.txt closes. Apec is not read. LinkedIn and Indeed are read by default (below); switch them off on the Search page.
+- **LinkedIn and Indeed (on by default, the owner's choice).** Their terms forbid automated reading: keeping them on is
+  your choice and your responsibility. On the Search page, step 3:
+  - *Also search LinkedIn and Indeed with my keywords*: the open-source [JobSpy](https://github.com/speedyapply/JobSpy)
+    library (MIT), **without any account**: LinkedIn's public job search and Indeed, 8 keywords of your profile at most,
+    25 offers each, in your date range. Only its plain-request readers are used (never its readers that imitate a
+    browser), no proxy; a site that refuses is left until the next scan.
+  - *Also read LinkedIn with my account*: LinkedIn's job search in the app's own browser, where you **sign in yourself**
+    (*Sign in to LinkedIn in the app's browser*; the app never types or keeps your password): 6 keywords, 2 pages each,
+    read by the open-source [linkedin-jobs-scraper](https://github.com/spinlud/py-linkedin-jobs-scraper) (MIT): 6
+    keywords, 15 offers each, one every 5 s, in a minimized window. It runs on the app's ordinary browser and
+    Playwright, installed **without** its `patchright` (a browser patched to hide automation, never used:
+    `pip install --no-deps linkedin-jobs-scraper==10.0.3`); its retries after a refusal are off. Not installed, or
+    LinkedIn's page not understood: the app's own LinkedIn reader takes over (40 offer pages a scan at most).
+  Both stop at the first refusal, security check or captcha and say so. Their offers go through the same filters and AI
+  analysis, and are merged with the same offer found on the company's own site. Choose where: France, Île-de-France or
+  Paris.
 - CVs go to a hosted AI only after you tick the consent box. For confidential data, prefer a paid plan whose terms
   exclude training, or a local Ollama model.
 - Text from websites is treated as untrusted; private network addresses are refused; LaTeX runs without shell escape.

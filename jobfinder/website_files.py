@@ -92,20 +92,46 @@ def remove_file(name: str, extra: Path = None) -> bool:
 
 def sync(s, force: bool = False) -> dict:
     """The websites of every file loaded when the app has none, or when a file changed and nothing was found yet (or
-    force). -> {'loaded': n websites | None, 'changed': a file changed but results are kept, 'skipped': [names]}."""
-    from .store import Job, Source, get_setting, load_new_sources, set_setting, unfinished_scan
+    force). When a file changed and results exist: its new websites are ADDED, the results kept (10 Dec 2026: a website
+    added to a file is read at the next scan without losing anything); only websites taken out of the files ask for a
+    reload (the results of the others would stay). -> {'loaded': n websites | None, 'added': n new websites kept with the
+    results, 'changed': websites were taken out of the files since they were loaded, 'skipped': [names]}."""
+    from .store import Job, Source, add_sources, get_setting, load_new_sources, set_setting, unfinished_scan
     files = website_files()
     sig = signature(files)
     have, found = s.query(Source).count(), s.query(Job).count()
-    changed = sig != get_setting(s, "website_files", {}).get("sig", "")
+    state = get_setting(s, "website_files", {})
+    changed = sig != state.get("sig", "")
     if not files or unfinished_scan(s):
-        return {"loaded": None, "changed": False, "skipped": []}
+        return {"loaded": None, "added": 0, "changed": False, "skipped": []}
     if force or not have or (changed and not found):
         urls, origins, skipped = read(files)
         load_new_sources(s, urls, origins)
-        set_setting(s, "website_files", {"sig": sig})
-        return {"loaded": len(urls), "changed": False, "skipped": skipped}
-    return {"loaded": None, "changed": changed, "skipped": []}
+        set_setting(s, "website_files", {"sig": sig, "removed": 0})
+        return {"loaded": len(urls), "added": 0, "changed": False, "skipped": skipped}
+    if not changed:
+        return {"loaded": None, "added": 0, "changed": bool(state.get("removed")), "skipped": []}
+    urls, origins, skipped = read(files)
+    added = add_sources(s, urls, origins)
+    removed = len(_taken_out(s, Source, urls, files))
+    set_setting(s, "website_files", {"sig": sig, "removed": removed})
+    return {"loaded": None, "added": added, "changed": bool(removed), "skipped": skipped}
+
+
+def _taken_out(s, Source, urls, files) -> list:
+    """The websites loaded from a website file that no file lists any more (the built-in keyword searches, whose origin is
+    not a file, are never counted)."""
+    from .store import normalize_url
+    from .urlclean import clean_source_url
+    listed = {normalize_url(clean_source_url(u)[0]) for u in urls}
+    names = {f.name for f in files} | {PASTED}
+    out = []
+    for src in s.query(Source).all():
+        origin = [x for x in (src.origin or "").split("\n") if x]
+        from_files = origin and all(x in names or x.lower().endswith((".html", ".htm")) for x in origin)
+        if from_files and src.url not in listed:
+            out.append(src.url)
+    return out
 
 
 def add_now(s, files) -> int:

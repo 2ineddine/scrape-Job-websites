@@ -142,14 +142,18 @@ def step_websites(running, n):
     with st.container(border=True, key="card_websites"):
         step(1, "Career websites", n["sites"] > 0)
         from jobfinder import website_files as wf
-        done = {"loaded": None, "changed": False, "skipped": []}
+        done = {"loaded": None, "added": 0, "changed": False, "skipped": []}
         if not running:  # the website files read by themselves: at launch, and when one changed before any result
             try:
                 with SessionLocal() as s:
                     done = wf.sync(s)
             except RuntimeError as e:
-                done = {"loaded": None, "changed": False, "skipped": []}
+                done = {"loaded": None, "added": 0, "changed": False, "skipped": []}
                 st.caption(str(e))
+            if done.get("added"):  # a website added to a file: read at the next scan, the results kept
+                st.toast(f"{done['added']} new website{'s' * (done['added'] > 1)} from your files added — your results "
+                         "are kept", icon=":material/add_link:")
+                st.rerun()
             if done["loaded"] is not None:
                 for name in done["skipped"]:
                     st.toast(f"{name} is over 2 MB: skipped", icon=":material/warning:")
@@ -162,8 +166,8 @@ def step_websites(running, n):
                               'are read by themselves).</div>')
         if done.get("changed"):
             r1, r2 = st.columns([3, 1], vertical_alignment="center")
-            r1.info("A website file changed since these websites were loaded. Reloading them clears the current results.",
-                    icon=":material/update:")
+            r1.info("Websites were taken out of your files since they were loaded (new ones are added by themselves). "
+                    "Reloading the files takes them out too, and clears the current results.", icon=":material/update:")
             if r2.button("Reload the websites", width="stretch", key="reload_sites"):
                 with SessionLocal() as s:
                     wf.sync(s, force=True)

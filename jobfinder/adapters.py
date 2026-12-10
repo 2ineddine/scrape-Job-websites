@@ -920,19 +920,35 @@ def _greenhouse_board(f, token, cfg, known, st):
     yield Page("api", r.url, jobs, total=1, ordered=False)
 
 
+def lever_text(j) -> str:
+    """A Lever offer's whole text, in the page's order: its description, its sections (Lever's 'lists': the tasks, the
+    profile wanted, what the company offers; 10 Dec 2026, Safran.AI: 5,500 characters that were not read) and its closing."""
+    parts = [j.get("descriptionPlain") or html_to_text(j.get("description") or "")]
+    for sec in j.get("lists") or []:
+        body = html_to_text(sec.get("content") or "")
+        if body:
+            parts.append(f"{(sec.get('text') or '').strip()}\n{body}".strip())
+    parts.append(j.get("additionalPlain") or html_to_text(j.get("additional") or ""))
+    return "\n\n".join(x.strip() for x in parts if x and x.strip())
+
+
 def crawl_lever(f, company, cfg, known, st):
+    """Lever's public postings API. company: the board's name ('safran-ai'), or 'eu:<name>' for a board on Lever's European
+    servers (jobs.eu.lever.co, its API api.eu.lever.co). The company's name is the source's (its board name is an id)."""
+    region, _, board = company.rpartition(":")
+    api = "https://api.eu.lever.co" if region == "eu" else "https://api.lever.co"
     skip, limit = 0, 100
     for _ in range(cfg["max_pages"]):
-        r = f.get(f"https://api.lever.co/v0/postings/{company}?mode=json&skip={skip}&limit={limit}")
+        r = f.get(f"{api}/v0/postings/{board}?mode=json&skip={skip}&limit={limit}")
         data = r.json()
         jobs = []
         for j in data:
             cat = j.get("categories", {}) or {}
             ms = j.get("createdAt")
             d = datetime.fromtimestamp(ms / 1000, timezone.utc).replace(tzinfo=None) if ms else None
-            jobs.append(_raw(j.get("text", ""), j.get("hostedUrl", ""), employer=company,
+            jobs.append(_raw(j.get("text", ""), j.get("hostedUrl", ""), employer="",
                              location=" ; ".join(cat.get("allLocations") or [cat.get("location", "")]),
-                             description=j.get("descriptionPlain", "") + " " + (j.get("additionalPlain") or ""),
+                             description=lever_text(j),
                              date=d, date_text=str(ms or ""), date_source="lever createdAt", date_conf=0.85 if d else 0.0,
                              apply_url=j.get("applyUrl", ""), platform_id=j.get("id", ""),
                              employment_type=cat.get("commitment", ""),
@@ -1958,8 +1974,8 @@ def detect_from_url(url):
         tok = dict(parse_qsl(p.query)).get("for") or (seg[0] if seg and seg[0] not in ("embed", "v1") else "")
         if tok:
             return "greenhouse", tok
-    if host == "jobs.lever.co" and seg:
-        return "lever", seg[0]
+    if host in ("jobs.lever.co", "jobs.eu.lever.co") and seg:
+        return "lever", ("eu:" if ".eu." in host else "") + seg[0]
     if host == "jobs.ashbyhq.com" and seg:
         return "ashby", seg[0]
     wd = _workday_arg(url)

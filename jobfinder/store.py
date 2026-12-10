@@ -327,7 +327,7 @@ def set_setting(s, key, value):
 _ATS_DOMAINS = ("myworkdayjobs.com", "smartrecruiters.com", "breezy.hr", "teamtailor.com", "icims.com", "recruitee.com",
                 "lever.co", "greenhouse.io", "ashbyhq.com", "myworkdaysite.com", "eightfold.ai", "talentview.io",
                 "welcomekit.co", "talent-soft.com", "taleez.com", "jobs.personio.de", "jobs.personio.com", "cvcatcher.io")
-_ATS_PATH = {"careers.smartrecruiters.com": 0, "jobs.smartrecruiters.com": 0, "jobs.lever.co": 0, "jobs.ashbyhq.com": 0,
+_ATS_PATH = {"careers.smartrecruiters.com": 0, "jobs.smartrecruiters.com": 0, "jobs.lever.co": 0, "jobs.eu.lever.co": 0, "jobs.ashbyhq.com": 0,
              "job-boards.greenhouse.io": 0, "boards.greenhouse.io": 0, "job-boards.eu.greenhouse.io": 0,
              "apply.workable.com": 0, "careers.werecruit.io": 1}  # host -> position of the company in the path
 _COMPANY_PAGES = ("jobs.stationf.co", "www.welcometothejungle.com", "welcometothejungle.com")  # '/companies/<company>'
@@ -335,7 +335,8 @@ _HOST_PREFIX = {"www", "jobs", "job", "careers", "career", "carrieres", "carrier
                 "emplois", "join", "apply", "talents", "talent", "work", "hiring"}
 
 
-_RENAMED = {"akka": "akkodis"}  # 'akka-cand.talent-soft.com': Akka is now Akkodis
+_RENAMED = {"akka": "akkodis",  # 'akka-cand.talent-soft.com': Akka is now Akkodis
+            "safran-ai": "Safran.AI"}  # its Lever board (written as the company writes it: kept as is)
 
 
 def company_from_url(url: str) -> str:
@@ -348,6 +349,8 @@ def company_from_url(url: str) -> str:
         name = re.sub(r"(?:-+\d+)?(?:\.html?)?$", "", seg[seg.index(board) + 1]).strip("-") or seg[seg.index(board) + 1]
     elif host in _ATS_PATH and len(seg) > _ATS_PATH[host]:
         name = re.sub(r"-\d+$", "", seg[_ATS_PATH[host]]) or seg[_ATS_PATH[host]]  # workable 'corwave-1' -> 'corwave'
+        if name.lower() in _RENAMED:
+            return _RENAMED[name.lower()]
     elif any(host.endswith(d) for d in _ATS_DOMAINS) and len(parts) > 2:
         words = [w for w in parts[0].split("-") if w not in _HOST_PREFIX and w not in ("fr", "en", "global", "external", "group",
                  "cand") and not w.isdigit()]  # 'planity-1651249729.teamtailor.com' -> 'planity'

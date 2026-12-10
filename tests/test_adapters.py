@@ -296,3 +296,34 @@ def test_a_full_teamtailor_feed_is_completed_from_the_career_pages():
     f = FakeFetcher({"jobs.rss": old})
     assert sum(len(pg.jobs) for pg in crawl_feed(f, ("https://jobs.x.fr/jobs.rss", "teamtailor"), CFG(), set(), ScanState())) == 100
     assert not any("show_more" in u for u in f.calls)
+
+
+def test_a_lever_board_gives_each_offer_s_sections_and_the_company_s_name_and_its_european_boards_are_read():
+    """10 Dec 2026, jobs.lever.co/safran-ai: Lever's 'lists' (the tasks, the profile wanted: 5,500 characters) were not read,
+    and the company was its board's id ('safran-ai'); boards on Lever's European servers were not recognised."""
+    from jobfinder.adapters import ScanState, crawl_lever, detect_from_url
+    assert detect_from_url("https://jobs.lever.co/safran-ai") == ("lever", "safran-ai")
+    assert detect_from_url("https://jobs.eu.lever.co/acme/123") == ("lever", "eu:acme")
+    offer = {"id": "3ff52c39", "text": "Stage - Data Scientist (H/F)", "hostedUrl": "https://jobs.lever.co/safran-ai/3ff52c39",
+             "applyUrl": "https://jobs.lever.co/safran-ai/3ff52c39/apply", "createdAt": 1762300800000,
+             "categories": {"location": "Paris", "allLocations": ["Paris", "Rennes"], "commitment": "Stage", "team": "R&D"},
+             "descriptionPlain": "Safran.AI développe des IA pour la défense.",
+             "lists": [{"text": "Vos missions", "content": "<li>Entraîner des modèles PyTorch</li><li>Les déployer</li>"},
+                       {"text": "Votre profil", "content": "<li>Master en IA</li>"}],
+             "additionalPlain": "Votre parcours de recrutement : 3 entretiens."}
+    asked = []
+
+    class F:
+        def get(self, url):
+            asked.append(url)
+            return type("R", (), {"url": url, "json": lambda self: [offer]})()
+
+        def note(self, *a):
+            pass
+    for board in ("safran-ai", "eu:acme"):
+        jobs = [j for pg in crawl_lever(F(), board, {"max_pages": 3}, set(), ScanState()) for j in pg.jobs]
+    assert asked[0].startswith("https://api.lever.co/v0/postings/safran-ai?") and asked[1].startswith("https://api.eu.lever.co/v0/postings/acme?")
+    d = jobs[0]["description"]
+    assert d.index("Safran.AI développe") < d.index("Vos missions") < d.index("Entraîner des modèles PyTorch") \
+        < d.index("Votre profil") < d.index("Master en IA") < d.index("Votre parcours de recrutement")
+    assert jobs[0]["employer"] == "" and jobs[0]["location"] == "Paris ; Rennes"  # the company: the source's name

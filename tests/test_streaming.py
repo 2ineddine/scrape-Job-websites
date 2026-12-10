@@ -658,3 +658,32 @@ def test_relevant_offers_are_matched_with_the_cv_while_the_next_websites_are_rea
     assert matched[0][0] < closed_at["t"]  # before the reading ended
     with db() as s:
         assert all(j.match_score == 75 for j in s.query(store.Job))
+
+
+def test_a_scan_stopped_by_every_ai_quota_resumes_by_itself_when_the_first_one_frees_up(db, monkeypatch):
+    """The user's request (10 Dec 2026): when the AI has no quota left, the scan saves where it ended and resumes. Every
+    model's daily quota out for 2 hours (beyond the 30 minutes the analysis waits): the scan ends 'not finished' with the
+    moment the first quota frees up; the Search page resumes it by itself then (the app open)."""
+    read, asked = [], []
+
+    def fake_ai(user, schema, cfg, s, keys=None, system=None):
+        e = llm.QuotaExhausted("every model's daily quota is used up")
+        e.wait = 7200
+        raise e
+
+    ids = _resume_setup(db, monkeypatch, read)
+    monkeypatch.setattr(analysis, "call_json", fake_ai)
+    cfg = {**CONFIG_DEFAULT, "date_preset": "Last 7 days"}
+    then = lambda pr, feed: analysis._pipeline(run_config(cfg), PROFILE_DEFAULT, {}, pr, None, feed)  # noqa: E731
+    t0 = time.time()
+    scan.run_scan(ids, cfg, PROFILE_DEFAULT, scan.Progress(), then)
+    with db() as s:
+        left = store.unfinished_scan(s)
+        assert left and left["pending"] == 3 and "quota" in left["why"]
+        assert t0 + 7100 < left["resume_at"] < time.time() + 7300
+    import ast
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+    fns = {n.name: ast.get_source_segment(src, n) for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}
+    assert "st.fragment(run_every=60)(_auto_resume)(left)" in fns["unfinished_box"]
+    assert 'time.time() >= left["resume_at"]' in fns["_auto_resume"] and "start_scan(resume=still)" in fns["_auto_resume"]

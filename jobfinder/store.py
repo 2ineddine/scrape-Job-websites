@@ -588,12 +588,13 @@ def scan_started(s, source_ids, cfg, profile, resume=None):
     set_setting(s, "last_scan", {**info, "state": "running", "pid": os.getpid(), "why": ""})
 
 
-def scan_ended(s, why=""):
-    """The scan is over: finished (why ''), or not (why: the reason, shown with the offer to resume it)."""
+def scan_ended(s, why="", resume_at=None):
+    """The scan is over: finished (why ''), or not (why: the reason, shown with the offer to resume it). resume_at: when
+    the AI's quota frees up (time.time()), the scan resuming by itself then while the app is open."""
     info = scan_record(s)
     if info:
         set_setting(s, "last_scan", {**info, "state": "interrupted" if why else "finished", "why": why,
-                                     "ended": utcnow().isoformat()})
+                                     "ended": utcnow().isoformat(), "resume_at": resume_at})
 
 
 def scan_todo(s, info) -> tuple[list[int], int, int]:

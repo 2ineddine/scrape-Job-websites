@@ -491,6 +491,8 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
                         prog.say(f"every AI model is at its limit: the analysis waits {wait / 60:.0f} min, offers kept in the queue")
                     return
                 finished(jid)
+                if wait > 0:  # the moment the first model is free again: the scan resumes by itself then (app open)
+                    prog.set(ai_resume_at=time.time() + wait)
                 stop_with(str(e))
                 return
             except BudgetExceeded as e:

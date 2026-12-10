@@ -27,11 +27,11 @@ from jobfinder.config import (APPLICANT_DEFAULT, CONFIG_DEFAULT, PRESET_DAYS, PR
                              upgrade_profile)
 from jobfinder.scan import PROBLEM_ORDER, Progress, run_scan, site_problem
 from jobfinder.store import (ENV_KEYS, CoverLetter, CVDocument, Job, SessionLocal, Source, ensure_gitignore, file_coverage,
-                             get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, load_new_sources, save_key, delete_key,
+                             get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, save_key, delete_key,
                              scan_ended, scan_running_elsewhere, set_setting, wipe_session_data, recent_count,
                              forget_recent_offers, restart_session, unfinished_scan, Application, APPLICATION_STATES,
                              add_application, applied_offers, set_applied)
-from jobfinder.web import extract_urls, offer_link, pasted_urls
+from jobfinder.web import offer_link, pasted_urls
 
 ASSETS = Path(__file__).parent / "assets"
 st.set_page_config(page_title="Job Finder", page_icon=str(ASSETS / "icon.svg"), layout="wide")
@@ -141,41 +141,67 @@ def _sig(files):
 def step_websites(running, n):
     with st.container(border=True, key="card_websites"):
         step(1, "Career websites", n["sites"] > 0)
-        files = st.file_uploader("HTML file(s) with the career pages — read, never executed", type=["html", "htm"],
-                                 accept_multiple_files=True, disabled=running)
-        if files and _sig(files) != st.session_state.get("sites_sig"):  # loaded as soon as the files are chosen
-            for f in files:
-                if f.size > 2_000_000:
-                    st.toast(f"{f.name} is over 2 MB: skipped", icon=":material/warning:")
-            origins = {}  # url -> the files that list it: the scan shows how much of each file it searched
-            for f in files:
-                if f.size <= 2_000_000:
-                    for u in extract_urls(f.getvalue().decode("utf-8", errors="replace")):
-                        origins.setdefault(u, []).append(f.name)
+        from jobfinder import website_files as wf
+        done = {"loaded": None, "changed": False, "skipped": []}
+        if not running:  # the website files read by themselves: at launch, and when one changed before any result
             try:
                 with SessionLocal() as s:
-                    load_new_sources(s, list(origins), origins)
+                    done = wf.sync(s)
             except RuntimeError as e:
-                st.error(str(e))
-                return
-            prog.reset()
-            st.session_state["sites_sig"] = _sig(files)
+                done = {"loaded": None, "changed": False, "skipped": []}
+                st.caption(str(e))
+            if done["loaded"] is not None:
+                for name in done["skipped"]:
+                    st.toast(f"{name} is over 2 MB: skipped", icon=":material/warning:")
+                prog.reset()
+                st.rerun()
+        files = wf.website_files()
+        sizes = wf.counts(files)
+        st.html(chips([(f"{f.name} · {sizes.get(f.name, 0)}", "navy" if f.parent == wf.EXTRA_DIR else "") for f in files])
+                if files else '<div class="jf-empty">No website file yet: add one below (websites*.html next to app.py '
+                              'are read by themselves).</div>')
+        if done.get("changed"):
+            r1, r2 = st.columns([3, 1], vertical_alignment="center")
+            r1.info("A website file changed since these websites were loaded. Reloading them clears the current results.",
+                    icon=":material/update:")
+            if r2.button("Reload the websites", width="stretch", key="reload_sites"):
+                with SessionLocal() as s:
+                    wf.sync(s, force=True)
+                prog.reset()
+                st.rerun()
+        up = st.file_uploader("Add another HTML file with career pages — read, never executed; kept and read again at each "
+                              "launch", type=["html", "htm"], accept_multiple_files=True, disabled=running, key="add_sites")
+        if up and _sig(up) != st.session_state.get("sites_sig"):
+            st.session_state["sites_sig"] = _sig(up)
+            added = [wf.add_file(f.name, f.getvalue()) for f in up if f.size <= wf.MAX_BYTES]
+            for f in up:
+                if f.size > wf.MAX_BYTES:
+                    st.toast(f"{f.name} is over 2 MB: skipped", icon=":material/warning:")
+            with SessionLocal() as s:
+                n_new = wf.add_now(s, added)
+            st.toast(f"{n_new} website(s) added", icon=":material/add:")
             st.rerun()
+        extra = [f for f in files if f.parent == wf.EXTRA_DIR]
+        if extra:
+            with st.expander(f"Files you added ({len(extra)})"):
+                for f in extra:
+                    a1, a2 = st.columns([5, 1], vertical_alignment="center")
+                    a1.caption(f"{f.name} — {sizes.get(f.name, 0)} websites")
+                    if a2.button("Remove", key=f"rmsite_{f.name}", disabled=running, width="stretch"):
+                        wf.remove_file(f.name)
+                        st.toast(f"{f.name} removed: its websites go at the next reload", icon=":material/delete:")
+                        st.rerun()
         with st.expander("…or paste URLs"):
             pasted = st.text_area("One URL per line", height=90, label_visibility="collapsed")
-            if st.button("Use these URLs", disabled=running or not pasted_urls(pasted)):
-                try:
-                    with SessionLocal() as s:
-                        load_new_sources(s, pasted_urls(pasted), {u: ["pasted URLs"] for u in pasted_urls(pasted)})
-                except RuntimeError as e:
-                    st.error(str(e))
-                    return
-                prog.reset()
+            if st.button("Add these URLs", disabled=running or not pasted_urls(pasted)):
+                with SessionLocal() as s:
+                    n_new = wf.add_now(s, [wf.add_pasted(pasted_urls(pasted))])
+                st.toast(f"{n_new} website(s) added", icon=":material/add:")
                 st.rerun()
         if n["sites"]:
             with SessionLocal() as s:
                 srcs = s.query(Source).all()
-            st.caption(f"**{len(srcs)} websites** ready. Loading another file replaces them. Search words, page numbers and "
+            st.caption(f"**{len(srcs)} websites** ready, from the files above. Search words, page numbers and "
                        "tracking codes from a past search are removed from company URLs, so every website is read whole "
                        "and filtered the same way; country filters and job-board searches are kept.")
             worse = [x for x in srcs if x.health and not x.health.endswith("read again now")]
@@ -473,14 +499,15 @@ def step_analysis(running, n):
         b1, b2 = st.columns(2)
         c["jobspy"] = b1.checkbox(
             "Also search LinkedIn and Indeed with my keywords", value=bool(c.get("jobspy", True)), disabled=running,
-            help="JobSpy (open source, no account): LinkedIn's public job search and Indeed, for the profile's keywords "
-                 "(8 at most, 25 offers each), in the date range. Plain requests at a calm pace, no proxy; a site that "
-                 "refuses is left until the next scan.")
+            help="JobSpy (open source, no account): Indeed for every keyword of the profile (50 offers each) in the date "
+                 "range, and LinkedIn's public search when your account does not read LinkedIn. Plain requests at a calm "
+                 "pace, no proxy; a site that refuses is left until the next scan.")
         c["linkedin_account"] = b2.checkbox(
             "Also read LinkedIn with my account", value=bool(c.get("linkedin_account", True)), disabled=running,
             help="LinkedIn's job search in the app's own browser, where you signed in to LinkedIn yourself (the app "
-                 "never types or keeps your LinkedIn password): 6 keywords, 2 pages each, 40 offer pages a scan at "
-                 "most, one page every 5 s, in a minimized window.")
+                 "never types or keeps your LinkedIn password): the last 24 hours, every keyword of the profile, every "
+                 "page while it holds wanted titles; only the wanted results are clicked (one every 3 s), in a minimized "
+                 "window; a result read before is not clicked again.")
         if c["jobspy"] or c["linkedin_account"]:
             places = ["France", "Île-de-France", "Paris"]
             c["boards_location"] = st.selectbox("LinkedIn and Indeed: where", places,
@@ -558,6 +585,16 @@ def start_scan(resume=None):
     st.rerun()
 
 
+def _auto_resume(left):
+    """Checked every minute while the Search page is open: the AI's quota has freed up, the scan resumes by itself."""
+    if left.get("resume_at") and time.time() >= left["resume_at"] and not prog.snap()[0]["running"]:
+        with SessionLocal() as s:
+            still = unfinished_scan(s)
+        if still and still.get("started") == left.get("started"):
+            st.toast("The AI's quota is free again: the scan resumes", icon=":material/play_arrow:")
+            start_scan(resume=still)
+
+
 def unfinished_box(left):
     """The last scan did not finish (Stop, time limit, AI credits, app closed): resume it, or start again."""
     started = datetime.fromisoformat(left["started"]).replace(tzinfo=timezone.utc).astimezone()  # saved in UTC: local time
@@ -571,6 +608,13 @@ def unfinished_box(left):
                    "scan's date range and search profile, and today's AI keys and models (add credits or a key in Settings "
                    "first if they ran out). **Start again** reads every website from the first one; the offers read in the "
                    "last 24 hours are not opened or analysed again.")
+        at = left.get("resume_at")
+        if at:  # every AI quota was out: it resumes by itself when the first one frees up (this page open)
+            when = datetime.fromtimestamp(at)
+            st.info(f"The AI's free quota frees up at **{when:%H:%M}**{'' if when.date() == datetime.now().date() else f' on {when:%d %b}'}: "
+                    "the scan **resumes by itself** then, as long as the app stays open (or click Resume now after adding "
+                    "credits or a key in Settings).", icon=":material/schedule:")
+            st.fragment(run_every=60)(_auto_resume)(left)
         a, b, _ = st.columns([1, 1, 3])
         if a.button("Resume", type="primary", icon=":material/play_arrow:", width="stretch", key="resume_scan"):
             start_scan(resume=left)

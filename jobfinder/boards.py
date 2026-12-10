@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlencode
 
 from .adapters import Page, _date, _raw, worth_opening
-from .config import PRESET_DAYS
+from .config import DATA_DIR, PRESET_DAYS
 from .web import AccessError, normalize_url
 
 JOBSPY_URL = "https://www.linkedin.com/jobs/"  # the built-in search's address (its own reader, never this page itself)
@@ -27,8 +27,16 @@ LI_ACCOUNT_LABEL, LI_ACCOUNT_ORIGIN = "LinkedIn (your account)", "LinkedIn searc
 LI_BASE = "https://www.linkedin.com"
 
 # how much each search reads in one scan (a few dozen offers: what keeps an account and an address out of trouble)
-MAX_KEYWORDS, PER_KEYWORD, DETAILS_PER_KEYWORD = 8, 25, 10
+MAX_KEYWORDS, PER_KEYWORD, DETAILS_PER_KEYWORD = 50, 50, 10  # every keyword (10 Dec 2026: miss no offer)
 LI_KEYWORDS, LI_PAGES, LI_DETAILS, LI_PAUSE = 6, 2, 40, 5.0
+LI_HOURS, LI_CLICK, LI_PER_KEYWORD = 24, 3.0, 25  # LinkedIn: the last 24 hours only (the user's choice, 9 Dec 2026)
+# LinkedIn's new search: every keyword of the profile (25 at most), every page while it still holds wanted titles (8 pages
+# of 25 at most): its AI search ranks by relevance and announces 'more than 99 results' for 24 hours (10 Dec 2026)
+LI_ALL_KEYWORDS, LI_MAX_PAGES = 50, 8
+# results clicked in one scan at most: what keeps the account out of LinkedIn's limits (a first full pass of 42 keywords
+# went past 120 in its first keyword, 10 Dec 2026). The rest is read at the next scan: one read is never clicked again
+LI_MAX_CLICKS = 300
+LI_FRESH_TAB, LI_CRASHES = 60, 3  # a fresh tab every 60 clicks; a crashed tab replaced 3 times at most
 
 
 def keywords(cfg, n) -> list[str]:
@@ -59,7 +67,7 @@ def _jobspy(site, term, cfg, n):
     from jobspy.model import Country, DescriptionFormat, ScraperInput, Site
     where = place(cfg)
     inp = ScraperInput(site_name=[Site(site)], search_term=term, country_indeed=Country.FRANCE, results_wanted=n,
-                       hours_old=hours(cfg), description_format=DescriptionFormat.PLAIN,
+                       hours_old=LI_HOURS if site == "linkedin" else hours(cfg), description_format=DescriptionFormat.PLAIN,
                        location=None if site == "indeed" and where.lower() == "france" else where)
     sc = {"linkedin": LinkedIn, "indeed": Indeed}[site]()
     return sc, sc.scrape(inp)
@@ -85,8 +93,11 @@ def crawl_jobspy(f, url, cfg, known, st, run=_jobspy):
     f.note(f"JobSpy: LinkedIn and Indeed searched for {len(words)} keywords of the profile, in {place(cfg)}, "
            f"{PER_KEYWORD} offers each at most (no account, no proxy)")
     seen, stopped, found = set(known), {}, 0
+    # LinkedIn read with the user's account: JobSpy reads Indeed only (no second reading of LinkedIn, whose guest pages
+    # refuse a shared mobile address at once - 8 Dec 2026)
+    sites = ("indeed",) if cfg.get("linkedin_account", True) else ("linkedin", "indeed")
     for w in words:
-        for site in ("linkedin", "indeed"):
+        for site in sites:
             if site in stopped:
                 continue
             if st.deadline and time.time() > st.deadline:
@@ -128,7 +139,7 @@ def crawl_jobspy(f, url, cfg, known, st, run=_jobspy):
                 else:
                     f.note(f"JobSpy {site} '{w}': {err[:100]}")
     f.note(f"JobSpy: {found} offers of LinkedIn and Indeed" + (f"; stopped: {', '.join(stopped)}" if stopped else ""))
-    if not found and len(stopped) == 2:
+    if not found and len(stopped) == len(sites):
         raise AccessError("access_restricted: LinkedIn and Indeed refused the reading for now (" +
                           "; ".join(f"{k}: {v}" for k, v in stopped.items())[:200] + "), never got around")
 
@@ -150,7 +161,10 @@ _DETAILS_JS = r"""() => { const q = s => document.querySelector(s);
               q('.topcard__flavor-row') || q('main');
   return {description: d ? d.innerText.trim() : '', top: top ? top.innerText.slice(0, 400) : ''}; }"""
 _NOT_A_FACT = re.compile(r"^(?:promoted|promu|easy apply|candidature simplifi|with verification|avec v[ée]rification|"
-                         r"actively recruiting|recrutement actif|viewed|vu\b|applied|\d+ (?:applicants|candidats))", re.I)
+                         r"actively recruiting|recrutement actif|viewed|vu\b|applied|\d+ (?:applicants|candidats)|"
+                         r"publication|posted|reposted|republi|soyez l.un des premiers|be an early applicant|·$)", re.I)
+_VERIFIED = re.compile(r"\s*\((?:offre d.emploi v[ée]rifi[ée]e|verified job)\)\s*$|\s+(?:with verification|avec "
+                       r"v[ée]rification)$", re.I)
 _AGO = re.compile(r"(?:il y a|reposted|republi[ée]e?)?\s*\d+\s*(?:minutes?|hours?|heures?|days?|jours?|weeks?|semaines?|"
                   r"months?|mois)\s*(?:ago)?|\b(?:today|aujourd.hui|yesterday|hier)\b", re.I)
 
@@ -171,9 +185,9 @@ def li_state(url: str, text: str) -> str:
 
 def card_raw(c: dict) -> dict:
     """A results card ({id, title, lines, time}) -> the app's offer: its title, company and place from the card's lines."""
-    title = re.sub(r"\s+(?:with verification|avec vérification)$", "", c.get("title") or "", flags=re.I).strip()
-    facts = [x for x in c.get("lines") or [] if x and x != title and not x.startswith(title) and not _NOT_A_FACT.match(x)
-             and not _AGO.fullmatch(x.strip())]
+    title = _VERIFIED.sub("", c.get("title") or "").strip()
+    facts = [x for x in c.get("lines") or [] if x and _VERIFIED.sub("", x).strip() != title and not x.startswith(title)
+             and not _NOT_A_FACT.match(x) and not _AGO.fullmatch(x.strip())]
     when = c.get("time") or next((x for x in c.get("lines") or [] if _AGO.search(x)), "")
     return _raw(title, f"{LI_BASE}/jobs/view/{c['id']}", employer=facts[0] if facts else "",
                 location=facts[1] if len(facts) > 1 else "", conf=0.75, provenance="linkedin-account",
@@ -200,7 +214,6 @@ def _browser_page(pw):
 
 # --------------------------------------------------------------------------- linkedin-jobs-scraper, on the app's browser
 LIJS_PER_KEYWORD, LIJS_PACE = 15, 5.0  # offers read per keyword (each one's details too), seconds between offers
-_LIJS_TIME = {1: "DAY", 3: "WEEK", 7: "WEEK", 14: "MONTH", 30: "MONTH"}
 
 
 class LinkedInRefused(Exception):
@@ -289,8 +302,7 @@ def crawl_linkedin_lijs(f, url, cfg, known, st, cls=None):
     words = keywords(cfg, LI_KEYWORDS)
     if not words:
         raise ConnectionError("no keyword in the search profile: nothing to search on LinkedIn")
-    days = PRESET_DAYS.get(cfg.get("date_preset", "Last 30 days"))
-    when = getattr(TimeFilters, _LIJS_TIME.get(days, "ANY"))
+    when = TimeFilters.DAY  # LinkedIn: the last 24 hours only (the user's choice, 9 Dec 2026)
     from . import apply as A
     sc = cls(headless=False, slow_mo=LIJS_PACE, adaptive_slow_mo=False, chrome_user_data_dir=str(A.PROFILE_DIR))
     got, errors = [], []
@@ -334,15 +346,232 @@ def crawl_linkedin_lijs(f, url, cfg, known, st, cls=None):
 
 
 def crawl_linkedin_account(f, url, cfg, known, st, open_page=None):
-    """LinkedIn signed in, in the app's browser: linkedin-jobs-scraper first (the user's choice, 7 Dec 2026); the app's own
-    reader (_linkedin_own) when the package is missing or does not understand LinkedIn's page."""
-    if open_page is None:
+    """LinkedIn signed in, in the app's browser, the last 24 hours: LinkedIn's new search page read by the app
+    (_linkedin_semantic, whatever the account's language); its older layout (_linkedin_own); linkedin-jobs-scraper (the
+    user's choice, 7 Dec 2026) when neither finds the page's results (it needs the account in English)."""
+    try:
+        yield from _linkedin_semantic(f, url, cfg, known, st, open_page or _browser_page)
+        return
+    except LookupError as e:
+        f.note(f"{e}: its older layout is read")
+    got = 0
+    for pg in _linkedin_own(f, url, cfg, known, st, open_page or _browser_page):
+        got += len(pg.jobs)
+        yield pg
+    if not got and open_page is None:
         try:
             yield from crawl_linkedin_lijs(f, url, cfg, known, st)
-            return
         except LookupError as e:
-            f.note(f"{e}: the app's own LinkedIn reader takes over")
-    yield from _linkedin_own(f, url, cfg, known, st, open_page or _browser_page)
+            f.note(str(e))
+
+
+# LinkedIn's new search page (December 2026, '/jobs/search-results/', its AI search): the results are blocks to click, an
+# offer's id shows only once it is clicked (the page's address, its panel's link), its description in the panel beside
+_MARK_JS = r"""() => { const out = []; let n = 0;
+  for (const e of document.querySelectorAll('div[role=button][componentkey]')) {
+    const lines = (e.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+    if (!e.querySelector('figure') || lines.length < 3 || e.getAttribute('aria-label')) continue;
+    e.setAttribute('data-jf-card', n); out.push({k: n++, lines: lines.slice(0, 10)}); }
+  return out; }"""
+_PANEL_JS = r"""k => { const e = document.querySelector(`[data-jf-card="${k}"]`); if (!e) return null;
+  e.scrollIntoView({block: 'center'}); e.click(); return true; }"""
+_READ_JS = r"""() => { const m = location.href.match(/currentJobId=(\d+)/);
+  const ids = [...document.querySelectorAll('a[href*="/jobs/view/"]')].map(a => (a.href.match(/\/jobs\/view\/(\d+)/) || [])[1]).filter(Boolean);
+  const t = document.body.innerText; let i = t.indexOf('À propos de l’offre d’emploi'); if (i < 0) i = t.indexOf('About the job');
+  let d = i >= 0 ? t.slice(i, i + 8000) : '';
+  for (const end of ['À propos de l’entreprise', 'About the company', 'Afficher moins', 'Show less', 'Offres similaires', 'Similar jobs'])
+    { const j = d.indexOf(end, 30); if (j > 0) d = d.slice(0, j); }
+  return {id: m ? m[1] : (ids[0] || ''), description: d.replace(/^(À propos de l’offre d’emploi|About the job)\s*/, '').trim()}; }"""
+
+
+CARDS_FILE, SNAPSHOTS, CARD_DAYS = DATA_DIR / "linkedin_cards.json", DATA_DIR / "linkedin_pages", 14
+
+
+def card_key(lines) -> str:
+    """A result block's identity without its id: its title, company and place (never its 'posted 7 hours ago')."""
+    from .web import norm
+    r = card_raw({"id": "0", "title": (lines or [""])[0], "lines": lines or [], "time": ""})
+    return norm(f"{r['title']} | {r['employer']} | {r['location']}")
+
+
+def load_cards(now=None) -> dict:
+    """{card_key: [offer id, last seen]} of the last CARD_DAYS days: a block known at an earlier scan is not clicked again."""
+    import json
+    now = now or time.time()
+    try:
+        cards = json.loads(CARDS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in cards.items() if isinstance(v, list) and len(v) == 2 and now - v[1] < CARD_DAYS * 86400}
+
+
+def save_cards(cards: dict):
+    import json
+    try:
+        CARDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CARDS_FILE.write_text(json.dumps(cards, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def snapshot(page, why: str, keep: int = 5):
+    """The page as LinkedIn drew it when the reader understood nothing of it, kept on this computer (the last `keep`): what
+    the reader is adapted from when LinkedIn changes its page again."""
+    try:
+        SNAPSHOTS.mkdir(parents=True, exist_ok=True)
+        name = SNAPSHOTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^a-z0-9]+', '-', why.lower())[:40]}.html"
+        name.write_text(f"<!-- {page.url} -->\n" + page.content(), encoding="utf-8")
+        for old in sorted(SNAPSHOTS.glob("*.html"))[:-keep]:
+            old.unlink()
+    except Exception:  # noqa: BLE001 - a snapshot never stops the reading
+        pass
+
+
+def _crashed(e) -> bool:
+    """The tab (or the connection to the app's browser) died under the reading: not LinkedIn's doing, a fresh tab goes on."""
+    m = str(e).lower()
+    return any(x in m for x in ("target crashed", "page crashed", "target closed", "has been closed", "browser closed",
+                                "connection closed"))
+
+
+def _check_page(page):
+    state = li_state(page.url, page.evaluate("() => document.body ? document.body.innerText.slice(0, 3000) : ''"))
+    if state == "signed_out":
+        raise AccessError("access_restricted: not signed in to LinkedIn in the app's browser. Open linkedin.com in the app's "
+                          "browser and sign in once yourself (the app never types your LinkedIn password), then scan again")
+    if state == "check":
+        raise AccessError("access_restricted: LinkedIn asks for a security check (or a captcha): the reading stopped at "
+                          "once, never got around. Pass it yourself in the app's browser before the next scan")
+
+
+def _linkedin_semantic(f, url, cfg, known, st, open_page=_browser_page):
+    """LinkedIn's new search page, signed in, in the app's browser: '<keyword> in <place>' (its search reads the place in the
+    words), the last 24 hours (LI_HOURS), every keyword of the profile (LI_ALL_KEYWORDS at most), page after page while a
+    page still holds a wanted title (LI_MAX_PAGES at most). A result whose title, date or place is already unwanted
+    (worth_opening) is never clicked; a wanted one is clicked in the page (LI_CLICK s apart, no page loaded for it) for the
+    offer's id and its description from the panel beside; one read at an earlier scan, or under another keyword, is not
+    clicked again (load_cards). -> raises LookupError when the page shows no result block (an older layout: _linkedin_own)."""
+    from playwright.sync_api import sync_playwright
+    words = keywords(cfg, LI_ALL_KEYWORDS)
+    if not words:
+        raise ConnectionError("no keyword in the search profile: nothing to search on LinkedIn")
+    f.note(f"LinkedIn (your account): {len(words)} keywords in {place(cfg)}, the last {LI_HOURS} hours, every page while it "
+           f"holds wanted titles ({LI_MAX_PAGES} at most), wanted results only clicked, one every {LI_CLICK:.0f} s")
+    seen, found, memory = set(known), 0, load_cards()
+    tally = {"pages": 0, "results": 0, "unwanted": 0, "known": 0, "clicked": 0, "no_id": 0}
+    crashes, fresh_at = 0, 0
+    with sync_playwright() as pw:
+        br, page = open_page(pw)
+
+        def reopen():
+            nonlocal br, page
+            for old in (page, br):  # (the browser connection is only disconnected: the app's browser stays open)
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            br, page = open_page(pw)
+
+        def read_page(w, n, prev, jobs):
+            """One search page: -> (its blocks' keys, wanted, how many blocks, stop) with `jobs` filled as the results are
+            read (kept when the tab crashes halfway). stop: 'end' (no further page), 'budget' (LI_MAX_CLICKS reached)."""
+            q = {"keywords": f"{w} in {place(cfg)}", "f_TPR": f"r{LI_HOURS * 3600}", "start": 25 * n}
+            page.goto(f"{LI_BASE}/jobs/search-results/?" + urlencode(q), wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(int(LI_PAUSE * 1000))
+            _check_page(page)
+            cards = page.evaluate(_MARK_JS)
+            if not cards:
+                if tally["pages"] == 0 and n == 0 and w == words[0]:
+                    snapshot(page, f"no result block {w}")
+                    raise LookupError("LinkedIn shows no result block of its new search page")
+                return None, 0, 0, "end"  # the end of this keyword's results
+            keys = [card_key(c["lines"]) for c in cards]
+            if keys == prev:
+                return keys, 0, len(cards), "end"  # LinkedIn shows the same page again: no further page
+            tally["pages"], tally["results"] = tally["pages"] + 1, tally["results"] + len(cards)
+            wanted, missed = 0, 0
+            for c, key in zip(cards, keys):
+                first = card_raw({"id": "0", "title": c["lines"][0], "lines": c["lines"], "time": ""})
+                if not worth_opening(cfg, first):
+                    tally["unwanted"] += 1  # its title, date or place is already out: never clicked
+                    continue
+                wanted += 1
+                known_id = (memory.get(key) or [None])[0]
+                if known_id and normalize_url(f"{LI_BASE}/jobs/view/{known_id}") in seen:
+                    tally["known"] += 1  # read at an earlier scan, under another keyword, or before a crash: not again
+                    memory[key][1] = time.time()
+                    continue
+                if tally["clicked"] >= LI_MAX_CLICKS:
+                    return keys, wanted, len(cards), "budget"
+                if not page.evaluate(_PANEL_JS, c["k"]):
+                    continue
+                page.wait_for_timeout(int(LI_CLICK * 1000))
+                d = page.evaluate(_READ_JS)
+                tally["clicked"] += 1
+                if not d.get("id"):
+                    missed += 1
+                    tally["no_id"] += 1
+                    continue
+                memory[key] = [d["id"], time.time()]
+                raw = card_raw({"id": d["id"], "title": c["lines"][0], "lines": c["lines"], "time": ""})
+                if normalize_url(raw["url"]) in seen:
+                    continue
+                seen.add(normalize_url(raw["url"]))
+                raw["description"] = d.get("description") or ""
+                jobs.append(raw)
+            if missed > max(2, wanted // 2):
+                snapshot(page, f"no offer id {w}")  # the panel changed: kept to adapt the reader
+            _check_page(page)
+            return keys, wanted, len(cards), ""
+
+        try:
+            for w in words:
+                prev, n = None, 0
+                if tally["clicked"] - fresh_at >= LI_FRESH_TAB:
+                    fresh_at = tally["clicked"]
+                    reopen()  # a fresh tab now and then: a tab that clicked hundreds of results ends up crashing
+                while n < LI_MAX_PAGES:
+                    if st.deadline and time.time() > st.deadline:
+                        st.details_capped = True
+                        f.note(f"LinkedIn: the time for this search is up at '{w}'")
+                        return
+                    jobs = []
+                    try:
+                        prev, wanted, count, stop = read_page(w, n, prev, jobs)
+                    except Exception as e:  # noqa: BLE001
+                        if not _crashed(e) or crashes >= LI_CRASHES:
+                            raise
+                        crashes += 1
+                        found += len(jobs)
+                        if jobs:
+                            yield Page(f"li:{w}:{n}", url, jobs, ordered=False)  # what was read before the crash
+                        f.note(f"LinkedIn: the tab stopped at '{w}' ({str(e).splitlines()[0][:80]}): a fresh one reads "
+                               "the same page again, its results already read are not clicked again")
+                        fresh_at = tally["clicked"]
+                        reopen()
+                        continue
+                    found += len(jobs)
+                    yield Page(f"li:{w}:{n}", url, jobs, ordered=False)
+                    if stop == "budget":
+                        f.note(f"LinkedIn: {LI_MAX_CLICKS} results read in this scan (the limit that protects your "
+                               "account): the others are read at the next scan")
+                        return
+                    if stop or not wanted or count < 20:
+                        break  # the end, a page without one wanted title (its search ranks by relevance), or the last page
+                    n += 1
+        finally:
+            save_cards(memory)
+            try:
+                page.close()
+            except Exception:
+                pass
+            try:
+                br.close()  # (connected to the app's browser: only disconnected, the browser stays open)
+            except Exception:
+                pass
+    f.note(f"LinkedIn (your account): {found} new offers of the last {LI_HOURS} hours - {tally['pages']} pages, "
+           f"{tally['results']} results: {tally['unwanted']} unwanted by their title, date or place (not clicked), "
+           f"{tally['known']} already known, {tally['clicked']} clicked" + (f", {tally['no_id']} without an id" if tally["no_id"] else ""))
 
 
 def _linkedin_own(f, url, cfg, known, st, open_page=_browser_page):
@@ -365,9 +594,8 @@ def _linkedin_own(f, url, cfg, known, st, open_page=_browser_page):
                     if st.deadline and time.time() > st.deadline:
                         st.details_capped = True
                         return
-                    q = {"keywords": w, "location": place(cfg), "sortBy": "DD", "start": 25 * n}
-                    if hours(cfg):
-                        q["f_TPR"] = f"r{hours(cfg) * 3600}"
+                    q = {"keywords": w, "location": place(cfg), "sortBy": "DD", "start": 25 * n,
+                         "f_TPR": f"r{LI_HOURS * 3600}"}
                     page.goto(f"{LI_BASE}/jobs/search/?" + urlencode(q), wait_until="domcontentloaded", timeout=45000)
                     page.wait_for_timeout(int(LI_PAUSE * 1000))
                     state = li_state(page.url, page.evaluate("() => document.body ? document.body.innerText : ''"))

@@ -10,7 +10,7 @@ import threading
 import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import parse_qsl, urlparse
 
@@ -109,7 +109,16 @@ def seen_before_range(s, job, cfg, now=None) -> str:
     (Scan of 2026-11-12, 'Last 24 hours': 145 of the 213 relevant offers had no date - Inria, Ensta, Davidson... - and,
     without this, the same ones would come back every day.)"""
     since = online_since(s, job)
-    return since if _before(since, range_start(cfg, now)) else ""
+    return since if _before(since, seen_cutoff(cfg, now)) else ""
+
+
+def seen_cutoff(cfg, now=None):
+    """The first day an offer may have been FIRST SEEN and still be inside the range. Its day is a UTC date, the range's
+    first day a Paris day: an offer first seen on UTC day D was online by Paris day D+1 (01:00) at the latest, so it is
+    before the range only when D+1 is (10 Dec 2026: between 00:00 and 01:00 in Paris, an offer seen 'yesterday' was
+    dropped from 'Last 24 hours')."""
+    start = range_start(cfg, now)
+    return start - timedelta(days=1) if start > date.min else start
 
 
 def hide_out_of_range(s, job, why):
@@ -130,7 +139,7 @@ def apply_filters(s, cfg, profile, now=None, source_ids=None, merge=True):
     """Pipeline stages 5-7: date -> France location -> fast title filter. Records reason for every outcome.
     source_ids: only the offers of these websites (a website just read); merge: then merge the duplicates of every website."""
     now, st = now or utcnow(), Counter()
-    first_day = range_start(cfg, now)
+    first_day = seen_cutoff(cfg, now)
     todo = s.query(Job).filter(Job.status == "new")
     if source_ids is not None:
         todo = todo.filter(Job.source_id.in_(list(source_ids)))
@@ -524,7 +533,7 @@ def scan_source(sid, cfg, fetcher, prog, t0):
             prog.inc("jobs", shown)
             prog.say(f"{label}: {len(kept)} offers kept from the last {RECENT_HOURS} h ({shown} in range): their pages are not "
                      "read again" + (", nor analysed again" if any(j.relevance_score is not None for j in kept) else ""))
-        first_day = range_start(cfg)
+        first_day = seen_cutoff(cfg)
         for url_, status_, d_, c_, t_, ex_ in s.query(Job.url, Job.status, Job.pub_date, Job.date_conf, Job.pub_date_text,
                                                       Job.extra).filter(Job.source_id == sid):
             if status_ == "out_of_range":
@@ -540,7 +549,9 @@ def scan_source(sid, cfg, fetcher, prog, t0):
         prog.say(f"START {label}")
         t_site = time.time()
         # one website's time; the Hellowork search with the profile's keywords reads about 40 lists: three times as long
-        site_limit = cfg.get("max_site_duration", 1200) * (3 if normalize_url(src.url) == normalize_url(HW_KEYWORDS_URL) else 1)
+        from .boards import JOBSPY_URL, LI_ACCOUNT_URL  # the keyword searches read many pages: three times the time
+        site_limit = cfg.get("max_site_duration", 1200) * (3 if normalize_url(src.url) in {
+            normalize_url(u) for u in (HW_KEYWORDS_URL, JOBSPY_URL, LI_ACCOUNT_URL)} else 1)
         # a website whose robots.txt asks a longer pause between requests (5 s: Neurones, Sii) gets its time stretched to
         # match, up to 3 times: the pause it asks for must never cut its reading short
         try:
@@ -863,7 +874,9 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
                 if not why:  # no stop, no time limit, no AI message: what is left says it
                     why = ([f"{len(todo)} websites not read"] if todo else []) + \
                           ([f"{pending} offers not analysed (no AI model answered)"] if pending else [])
-                scan_ended(s, "; ".join(why) if todo or pending else "")
+                # every AI quota out: when the first one frees up, the scan resumes by itself (the app open, Search page)
+                resume_at = prog.snap()[0].get("ai_resume_at") if pending else None
+                scan_ended(s, "; ".join(why) if todo or pending else "", resume_at=resume_at)
                 if todo or pending:
                     prog.say(f"scan not finished ({'; '.join(why)}): {len(todo)} websites to read, {pending} offers to "
                              "analyse - it can be resumed")

@@ -2640,10 +2640,11 @@ def test_the_hellowork_search_is_a_source_only_when_ticked():
     engine = create_engine("sqlite://")
     store.Base.metadata.create_all(engine)
     with sessionmaker(bind=engine)() as s:
-        ids = store.keyword_sources(s, {"hellowork_keywords": True})
+        off = {"jobspy": False, "linkedin_account": False}  # (LinkedIn and Indeed: their own test, test_boards)
+        ids = store.keyword_sources(s, {"hellowork_keywords": True, **off})
         assert len(ids) == 1 and s.get(store.Source, ids[0]).url == HW_KEYWORDS_URL
-        assert store.keyword_sources(s, {}) == ids  # on by default, added once
-        assert store.keyword_sources(s, {"hellowork_keywords": False}) == [] and s.query(store.Source).count() == 0
+        assert store.keyword_sources(s, dict(off)) == ids  # on by default, added once
+        assert store.keyword_sources(s, {"hellowork_keywords": False, **off}) == [] and s.query(store.Source).count() == 0
 
 
 def test_robots_txt_can_be_switched_off_before_a_scan(monkeypatch):
@@ -3012,3 +3013,17 @@ def test_a_page_holding_next_to_nothing_of_the_offers_it_announces_is_rendered(m
     list(crawl_generic(SiteFetcher({"nos_offres.html": few, "offre-": f.routes["offre-"]}), "https://bank.fr/fr/nos_offres.html",
                        CFG(), set(), ScanState()))
     assert asked == []
+
+
+def test_an_offer_seen_yesterday_is_kept_in_the_last_24_hours_even_just_after_midnight_in_paris():
+    """10 Dec 2026, 00:05 in Paris: the day an offer was first seen is a UTC date, the range's first day a Paris day; an
+    offer first seen on 8 Dec (UTC) at 23:30 UTC on the 9th (00:30 on the 10th in Paris) was dropped from 'Last 24 hours'.
+    One day of tolerance: never dropped for the time zone; seen two days before the range: still out."""
+    from datetime import datetime
+    from jobfinder.config import CONFIG_DEFAULT, run_config
+    from jobfinder.scan import seen_cutoff
+    cfg = run_config({**CONFIG_DEFAULT, "date_preset": "Last 24 hours"})
+    now = datetime(2026, 12, 9, 23, 30)  # 00:30 on the 10th in Paris: the range starts on the 9th (Paris)
+    assert str(seen_cutoff(cfg, now)) == "2026-12-08"
+    from jobfinder.scan import _before
+    assert not _before("2026-12-08", seen_cutoff(cfg, now)) and _before("2026-12-07", seen_cutoff(cfg, now))

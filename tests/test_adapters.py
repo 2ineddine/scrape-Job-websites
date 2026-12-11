@@ -1,5 +1,7 @@
 """Offline tests of the platform adapters and detection, on answers shaped like the real ones (no network)."""
 import json
+import pytest
+
 from datetime import datetime, timedelta
 
 from jobfinder.adapters import (ScanState, _workday_arg, crawl_feed, crawl_icims, crawl_successfactors, crawl_wordpress,
@@ -327,3 +329,131 @@ def test_a_lever_board_gives_each_offer_s_sections_and_the_company_s_name_and_it
     assert d.index("Safran.AI développe") < d.index("Vos missions") < d.index("Entraîner des modèles PyTorch") \
         < d.index("Votre profil") < d.index("Master en IA") < d.index("Votre parcours de recrutement")
     assert jobs[0]["employer"] == "" and jobs[0]["location"] == "Paris ; Rennes"  # the company: the source's name
+
+
+def test_accenture_s_offers_are_read_from_its_own_search_service_all_pages_newest_first():
+    """11 Dec 2026: Accenture's page was taken for Workday (its only Workday link: the candidates' sign-in page) and Workday
+    refuses the app; its page asks Accenture's own search service, which answers: 166 offers in France, 100 a request."""
+    from jobfinder.adapters import ScanState, crawl_accenture, detect_from_url
+    assert detect_from_url("https://www.accenture.com/fr-fr/careers/jobsearch") == ("accenture", "fr-fr")
+    assert detect_from_url("https://www.accenture.com/fr-fr/about/company-index") is None
+    asked = []
+
+    def doc(i):
+        return {"title": f"Ingénieur IA {i}", "jobDetailUrl": f"https://www.accenture.com/{{0}}/careers/jobdetails?id=R{i}_fr-fr",
+                "location": ["Paris"], "country": "France", "updateDate": "2026-12-10T02:48:06.862-08:00",
+                "jobDescriptionClean": "Concevoir des modèles.", "qualificationClean": "Master en IA.", "requisitionId": f"R{i}"}
+
+    class F:
+        def request(self, method, url, files=None, headers=None):
+            form = {k: v[1] for k, v in files.items()}
+            asked.append((method, url, form["startIndex"], form["jobCountry"], form["countrySite"]))
+            start = int(form["startIndex"])
+            docs = [doc(i) for i in range(start, min(start + 100, 150))]
+            return type("R", (), {"json": lambda self: {"data": docs, "totalHits": {"total": 150}}})()
+    jobs = [j for pg in crawl_accenture(F(), "fr-fr", {"max_pages": 10}, set(), ScanState()) for j in pg.jobs]
+    assert [a[2] for a in asked] == ["0", "100"] and asked[0][:2] == ("POST", "https://www.accenture.com/api/accenture/elastic/findjobs")
+    assert asked[0][3:] == ("France", "fr-fr") and len(jobs) == 150
+    assert jobs[0]["url"] == "https://www.accenture.com/fr-fr/careers/jobdetails?id=R0_fr-fr" and jobs[0]["employer"] == "Accenture"
+    assert jobs[0]["description"] == "Concevoir des modèles. Master en IA." and jobs[0]["date"] is not None
+
+
+def test_eightfold_s_newer_career_sites_are_read_with_their_dates_and_descriptions():
+    """11 Dec 2026, NVIDIA: Workday refuses the app, its own site jobs.nvidia.com (Eightfold's newer 'pcsx' service)
+    answers: 19 offers in France, each with its posting date ('postedTs') and its description (position_details)."""
+    from urllib.parse import parse_qs, urlparse
+    from jobfinder.adapters import ScanState, _pcsx_arg, crawl_eightfold_pcsx
+    page = '<html><script>const viewHTMLNamespace = "pcsx_view";</script><link href="https://eightfold.ai/x.css"></html>'
+    assert _pcsx_arg("https://jobs.nvidia.com/careers", page) == "https://jobs.nvidia.com|nvidia.com"
+    assert _pcsx_arg("https://jobs.acme.com/careers", "<html>eightfold</html>") is None
+    asked = []
+
+    class F:
+        def get(self, url):
+            asked.append(url)
+            q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+            if "/position_details" in url:
+                body = {"data": {"jobDescription": f"<p>Train LLMs {q['position_id']}</p>"}}
+            else:
+                start = int(q["start"])
+                body = {"data": {"count": 12, "positions": [
+                    {"id": 900 + i, "name": f"Senior Deep Learning Engineer {i}", "locations": ["France, Courbevoie"],
+                     "postedTs": 1796947200, "positionUrl": f"/careers/job/{900 + i}", "department": "AI"}
+                    for i in range(start, min(start + 10, 12))]}}
+            return type("R", (), {"url": url, "json": lambda self: body})()
+
+        def note(self, *a):
+            pass
+    cfg = {"max_pages": 5, "max_details_per_source": 50, "_profile": {"keywords": ["deep learning"]}}
+    jobs = [j for pg in crawl_eightfold_pcsx(F(), "https://jobs.nvidia.com|nvidia.com", cfg, set(), ScanState()) for j in pg.jobs]
+    searches = [parse_qs(urlparse(u).query) for u in asked if "/search" in u]
+    assert [s["start"] for s in searches] == [["0"], ["10"]] and searches[0]["domain"] == ["nvidia.com"]
+    assert searches[0]["sort_by"] == ["timestamp"] and len(jobs) == 12
+    assert jobs[0]["url"] == "https://jobs.nvidia.com/careers/job/900" and jobs[0]["date"] is not None
+    assert jobs[0]["description"] == "Train LLMs 900"
+
+
+def test_a_blocked_platform_address_is_read_on_the_company_s_own_career_site(monkeypatch):
+    """11 Dec 2026: NVIDIA's, DXC's and Kyndryl's Workday boards refuse the app; their own career sites answer it. The
+    blocked address is read there (OWN_SITES); offers left out by their title still mean the site was read."""
+    from jobfinder import crawler
+    from jobfinder.adapters import Page, ScanState, _raw
+    from jobfinder.web import AccessError
+    monkeypatch.setitem(crawler.OWN_SITES, "acme.wd3.myworkdayjobs.com", "https://jobs.acme.com/careers")
+    read = []
+
+    def fake(f, url, cfg, known, st):
+        read.append(url)
+        if "myworkdayjobs" in url:
+            raise AccessError("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request")
+        st.platform = "pcsx"
+        yield Page("p1", url, [_raw("Senior Deep Learning Engineer", "https://jobs.acme.com/careers/job/1")], ordered=False)
+    monkeypatch.setattr(crawler, "_crawl_source", fake)
+
+    class N:
+        notes = []
+
+        def note(self, m):
+            self.notes.append(m)
+    st = ScanState()
+    jobs = [j for pg in crawler.crawl_source(N(), "https://acme.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), st)
+            for j in pg.jobs]
+    assert read == ["https://acme.wd3.myworkdayjobs.com/External", "https://jobs.acme.com/careers"] and len(jobs) == 1
+    assert "the company's own career site" in st.platform
+    # its offers all left out by their title: read all the same, not 'blocked'
+    def left_out(f, url, cfg, known, st):
+        if "myworkdayjobs" in url:
+            raise AccessError("access_restricted: HTTP 429")
+        st.skipped = 2
+        return iter(())
+    monkeypatch.setattr(crawler, "_crawl_source", left_out)
+    assert list(crawler.crawl_source(N(), "https://acme.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), ScanState())) == []
+    # a site that is not in the table: still blocked
+    with pytest.raises(AccessError):
+        list(crawler.crawl_source(N(), "https://other.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), ScanState()))
+
+
+def test_renault_s_offers_are_read_from_its_own_site_s_service_for_france():
+    """11 Dec 2026: Renault's Workday board refuses the app; renaultgroup.com mirrors its offers through its own service
+    (GetWorkdayJobsList, the page's own query): 290 offers in France, 100 a request, each with its date and city."""
+    from jobfinder.adapters import ScanState, crawl_renault, detect_from_url
+    assert detect_from_url("https://www.renaultgroup.com/carrieres-renault/nos-offres-monde/") == ("renault", "fr")
+    asked = []
+
+    class F:
+        def post_json(self, url, q):
+            asked.append((url, q["variables"]["country"], q["variables"]["page"], q["variables"]["limit"]))
+            page = q["variables"]["page"]
+            nodes = [{"id": f"j{page}{i}", "start_date": "2026-12-10", "title": f"Ingénieur IA {page}-{i}", "country": "France",
+                      "city": "Guyancourt", "contract_type": "Salarié - CDI",
+                      "job_posting_url": f"https://alliancewd.wd3.myworkdayjobs.com/renault-group-careers/job/Guyancourt/IA_{page}{i}"}
+                     for i in range(3)]
+            body = {"workdayJobs": {"nodes": nodes, "workdayJobPagination": {"total": 6, "totalPage": 2,
+                                                                              "nextPage": 2 if page == 1 else None}}}
+            return type("R", (), {"json": lambda self: body})()
+    jobs = [j for pg in crawl_renault(F(), "fr", {"max_pages": 10, "site_filter_location": "France"}, set(), ScanState())
+            for j in pg.jobs]
+    assert asked == [("https://www.renaultgroup.com/api/fetch/", ["France"], 1, 100),
+                     ("https://www.renaultgroup.com/api/fetch/", ["France"], 2, 100)]
+    assert len(jobs) == 6 and jobs[0]["location"] == "Guyancourt, France" and jobs[0]["date"] is not None
+    assert jobs[0]["employer"] == "Renault Group"

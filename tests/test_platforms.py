@@ -3027,3 +3027,27 @@ def test_an_offer_seen_yesterday_is_kept_in_the_last_24_hours_even_just_after_mi
     assert str(seen_cutoff(cfg, now)) == "2026-12-08"
     from jobfinder.scan import _before
     assert not _before("2026-12-08", seen_cutoff(cfg, now)) and _before("2026-12-07", seen_cutoff(cfg, now))
+
+
+def test_offers_read_on_a_company_s_page_are_kept_when_the_platform_they_link_refuses_the_app(monkeypatch):
+    """11 Dec 2026, Accenture: its page, rendered, lists offers whose links go to Workday; Workday refuses the app (its
+    challenge, never got around). The website was then 'blocked' with nothing: the offers read on its own page are kept."""
+    from jobfinder import crawler
+    from jobfinder.crawler import crawl_source
+    from jobfinder.web import AccessError
+    links = "".join(f'<li><a href="https://acme.wd3.myworkdayjobs.com/en-US/Acme/job/Paris/Data-Scientist_R{i}">Data Scientist {i} - H/F</a>'
+                    f'<span>Paris</span></li>' for i in range(12))
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (f"<html><body><h1>Nos offres</h1><ul>{links}</ul></body></html>", []))
+
+    def refused(f, arg, cfg, known, st):
+        raise AccessError("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request")
+        yield
+    monkeypatch.setitem(crawler.ADAPTERS, "workday", refused)
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    f, st = F({"acme.fr": "<html><body><h1>Nos offres</h1><div id='app'></div></body></html>"}), ScanState()
+    jobs = [j for pg in crawl_source(f, "https://www.acme.fr/carrieres/offres", {**CFG(), "jobspy": False}, set(), st) for j in pg.jobs]
+    assert len(jobs) == 12 and "workday refused" in st.platform
+    assert any("the offers read on the company's own page are kept" in n for n in f.notes)

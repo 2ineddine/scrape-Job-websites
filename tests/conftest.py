@@ -18,3 +18,12 @@ def _no_gone_models(monkeypatch):
     monkeypatch.setattr(web, "online", lambda fresh=30: True)
     from jobfinder import apply
     monkeypatch.setattr(apply, "free_memory_mb", lambda: None)  # the application window never waits for memory in tests
+    from jobfinder import boards
+
+    def _no_app_browser(pw):  # 11 Dec 2026: a test reached LinkedIn's company search and opened the user's own browser
+        raise RuntimeError("tests never open the app's browser (the user's LinkedIn account)")
+    monkeypatch.setattr(boards, "_browser_page", _no_app_browser)
+
+    def _no_indeed(site, term, cfg, n):  # a blocked website's search on Indeed: never a real request in tests
+        return type("NoScraper", (), {"error": "", "warnings": []})(), []
+    monkeypatch.setattr(boards, "_jobspy", _no_indeed)

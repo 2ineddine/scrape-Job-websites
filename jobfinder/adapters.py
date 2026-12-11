@@ -1548,6 +1548,52 @@ def crawl_eightfold(f, origin, cfg, known, st):
     st.truncated = True
 
 
+def _pcsx_arg(url, html):
+    """Eightfold's newer career sites on the company's own address (jobs.nvidia.com, 11 Dec 2026): the page asks
+    /api/pcsx/search. -> 'origin|domain' (the company's domain, which the service asks for)."""
+    if not (re.search(r"\bpcsx", html) and "eightfold" in html.lower()):
+        return None
+    host = (urlparse(url).hostname or "").lower()
+    return f"{_origin(url)}|{'.'.join(host.split('.')[-2:])}"
+
+
+def crawl_eightfold_pcsx(f, arg, cfg, known, st):
+    """Eightfold's newer service: /api/pcsx/search (10 a page, newest first, France when wanted); 'postedTs' is the posting
+    date, /api/pcsx/position_details the description (NVIDIA, 11 Dec 2026: 19 offers in France, Workday refusing the app)."""
+    origin, domain = arg.split("|", 1)
+    budget, start, num = _Budget(cfg, st), 0, 10
+    loc = "France" if _wants_france(cfg) else ""
+    for _ in range(cfg["max_pages"]):
+        r = f.get(f"{origin}/api/pcsx/search?" + urlencode({"domain": domain, "query": "", "location": loc, "start": start,
+                                                              "sort_by": "timestamp"}))
+        data = r.json().get("data") or {}
+        posts, jobs, count = data.get("positions") or [], [], int(data.get("count") or 0)
+        for p in posts:
+            ts = p.get("postedTs") or p.get("creationTs")
+            d = datetime.fromtimestamp(int(ts), timezone.utc).replace(tzinfo=None) if ts else None
+            u = urljoin(origin, p.get("positionUrl") or f"/careers/job/{p.get('id')}")
+            raw = _raw(p.get("name", ""), u, location=" ; ".join(p.get("locations") or []), department=p.get("department", ""),
+                       platform_id=str(p.get("displayJobId") or p.get("id", "")),
+                       remote_hint=(str(p.get("workLocationOption", "")).lower() == "remote") or None, conf=0.85,
+                       provenance="eightfold-pcsx", date=d, date_conf=0.85 if d else 0.0,
+                       date_source="eightfold pcsx postedTs" if d else "", date_text=str(ts or ""))
+            if normalize_url(u) not in known and worth_opening(cfg, raw) and budget.take():
+                try:
+                    det = f.get(f"{origin}/api/pcsx/position_details?" + urlencode(
+                        {"position_id": p.get("id"), "domain": domain, "hl": "en"})).json().get("data") or {}
+                    raw.update(description=html_to_text(det.get("jobDescription") or "")[:15000], conf=0.9)
+                except AccessError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the offer is kept with its list data
+                    f.note(f"eightfold detail failed {p.get('id')}: {e}")
+            jobs.append(raw)
+        yield Page(f"start={start}", r.url, jobs, total=-(-count // num) or None, ordered=True)
+        start += num
+        if len(posts) < num or start >= count:
+            return
+    st.truncated = True
+
+
 def _jibe_arg(url, html):
     """Jibe career sites (careers.se.com): the page loads /api/jobs; the site's own filters (location, keywords) are kept."""
     if not re.search(r"jibecdn|jibe-|\bjibe\b|/api/jobs\?", html, re.I):
@@ -1974,6 +2020,10 @@ def detect_from_url(url):
         tok = dict(parse_qsl(p.query)).get("for") or (seg[0] if seg and seg[0] not in ("embed", "v1") else "")
         if tok:
             return "greenhouse", tok
+    if _accenture_arg(url):
+        return "accenture", _accenture_arg(url)
+    if _renault_arg(url):
+        return "renault", _renault_arg(url)
     if host in ("jobs.lever.co", "jobs.eu.lever.co") and seg:
         return "lever", ("eu:" if ".eu." in host else "") + seg[0]
     if host == "jobs.ashbyhq.com" and seg:
@@ -2034,7 +2084,7 @@ def detect_from_page(f, url, html):
     soup = BeautifulSoup(html, PARSER)
     html = js_joined(html)  # (after the soup: only the patterns below read the joined addresses)
     low = html.lower()
-    for name, arg in (("jibe", _jibe_arg(url, html)), ("phenom", _phenom_arg(url, html))):
+    for name, arg in (("jibe", _jibe_arg(url, html)), ("phenom", _phenom_arg(url, html)), ("pcsx", _pcsx_arg(url, html))):
         if arg:  # before iCIMS / Workday: these sites link their apply forms there
             return name, arg
     # SuccessFactors' own files ('/platform/js/j2w/', 'rmkcdn.successfactors.com'), never the letters 'j2w' and 'rmk' alone:
@@ -2239,6 +2289,88 @@ def find_board(f, url):
     return None
 
 
+# Accenture's own job search (www.accenture.com/<site>/careers/jobsearch): its page asks Accenture's own search service
+# for its offers, 12 at a time (11 Dec 2026: the page's only Workday link is the candidates' sign-in page, and Workday
+# refuses the app; the service answers it, 166 offers in France with their descriptions and dates, newest first)
+ACCENTURE_API = "https://www.accenture.com/api/accenture/elastic/findjobs"
+_ACCENTURE_COUNTRY = {"fr": "France", "be": "Belgium", "ch": "Switzerland", "lu": "Luxembourg", "ca": "Canada",
+                      "gb": "United Kingdom", "de": "Germany", "es": "Spain", "it": "Italy", "nl": "Netherlands", "us": "USA"}
+
+
+def _accenture_arg(url):
+    p = urlparse(url)
+    m = re.match(r"/([a-z]{2})-([a-z]{2})/careers/(?:jobsearch|jobdetails|explore-careers)", p.path or "")
+    if (p.hostname or "").lower() in ("www.accenture.com", "accenture.com") and m:
+        return f"{m[1]}-{m[2]}"
+    return None
+
+
+def crawl_accenture(f, site, cfg, known, st):
+    country = _ACCENTURE_COUNTRY.get(site.split("-")[0], "France")
+    gate, start, size = cfg.get("_gate"), 0, 100
+    for n in range(cfg["max_pages"]):
+        form = {"startIndex": str(start), "maxResultSize": str(size), "jobKeyword": "", "jobCountry": country,
+                "jobLanguage": site, "countrySite": site, "sortBy": "2", "searchType": "vectorSearch",
+                "enableQueryBoost": "true", "minScore": "0.6", "getFeedbackJudgmentEnabled": "true",
+                "useCleanEmbedding": "true", "score": "true", "totalHits": "true", "debugQuery": "false", "jobFilters": "[]"}
+        r = f.request("POST", ACCENTURE_API, files={k: (None, v) for k, v in form.items()}, headers={"Accept": "application/json"})
+        data = r.json()
+        docs, total = data.get("data") or [], ((data.get("totalHits") or {}).get("total") or 0)
+        st.announced = st.announced or int(total or 0)
+        jobs, older = [], 0
+        for d in docs:
+            link = (d.get("jobDetailUrl") or "").replace("{0}", site)
+            if not d.get("title") or not link:
+                continue
+            raw = _raw(d["title"], link, employer="Accenture", location=", ".join(d.get("location") or []) or d.get("feedCity", ""),
+                       description=" ".join(x for x in (d.get("jobDescriptionClean"), d.get("qualificationClean"),
+                                                        d.get("additionalInformation")) if isinstance(x, str) and x),
+                       country_hint=d.get("country") or country, employment_type=d.get("jobScheduleDescription", ""),
+                       remote_hint=("remote" in str(d.get("remoteType", "")).lower()) or None,
+                       platform_id=d.get("requisitionId", ""), conf=0.9, provenance="accenture-api",
+                       **_date(d.get("updateDate"), "accenture updateDate", 0.8))
+            older += bool(gate and raw["date"] and gate(raw["date"], raw["date_conf"], raw["date_text"]) is False)
+            jobs.append(raw)
+        yield Page(f"start={start}", ACCENTURE_API, jobs, total=max(1, -(-int(total or 0) // size)), sorted=True)
+        start += size
+        if not docs or start >= int(total or 0) or (docs and older == len(docs)):
+            return  # every offer read, or a whole page older than the range (newest first)
+    st.truncated = True
+
+
+# Renault Group's own career site (renaultgroup.com/carrieres-renault/nos-offres-monde/): its page asks Renault's own
+# service (/api/fetch/, GetWorkdayJobsList: the same query, kept in data/company_sites) for the offers it mirrors from
+# Workday, which refuses the app (11 Dec 2026: 290 offers in France, 100 a request, each with its date, city, contract)
+RENAULT_API = "https://www.renaultgroup.com/api/fetch/"
+_RENAULT_QUERY = __import__("pathlib").Path(__file__).parent / "data" / "company_sites" / "renaultgroup_jobs_list.json"
+
+
+def _renault_arg(url):
+    p = urlparse(url)
+    if (p.hostname or "").lower() == "www.renaultgroup.com" and re.search(r"/(?:carrieres-renault|careers)/", p.path or ""):
+        return "en" if "/en/" in p.path else "fr"
+    return None
+
+
+def crawl_renault(f, language, cfg, known, st):
+    body = json.loads(_RENAULT_QUERY.read_text(encoding="utf-8"))
+    country = ["France"] if _wants_france(cfg) else [""]
+    for page in range(1, cfg["max_pages"] + 1):
+        q = {**body, "variables": {**body["variables"], "language": language, "country": country, "limit": 100, "page": page}}
+        data = (f.post_json(RENAULT_API, q).json() or {}).get("workdayJobs") or {}
+        nodes, pages = data.get("nodes") or [], data.get("workdayJobPagination") or {}
+        jobs = [_raw(n.get("title", ""), n.get("job_posting_url", ""), employer="Renault Group",
+                     location=", ".join(x for x in (n.get("city"), n.get("country")) if x), department=n.get("family_group", ""),
+                     employment_type=n.get("contract_type", ""), country_hint=n.get("country"), platform_id=n.get("id", ""),
+                     conf=0.8, provenance="renaultgroup-api", **_date(n.get("start_date"), "renaultgroup start_date", 0.75))
+                for n in nodes if n.get("title") and n.get("job_posting_url")]
+        st.announced = st.announced or int(pages.get("total") or 0)
+        yield Page(f"page={page}", RENAULT_API, jobs, total=pages.get("totalPage"), ordered=False)
+        if not nodes or not pages.get("nextPage"):
+            return
+    st.truncated = True
+
+
 def _talentsoft_arg(url):
     p = urlparse(url)
     q = dict(parse_qsl(p.query))
@@ -2256,4 +2388,5 @@ ADAPTERS = {"greenhouse": crawl_greenhouse, "lever": crawl_lever, "ashby": crawl
             "successfactors": crawl_successfactors, "icims": crawl_icims, "wordpress": crawl_wordpress,
             "phenom": crawl_phenom, "eightfold": crawl_eightfold, "jibe": crawl_jibe, "workable": crawl_workable,
             "talentview": crawl_talentview, "softy": crawl_softy, "personio": crawl_personio,
-            "francetravail": crawl_francetravail, "jobspipe": crawl_jobspipe}
+            "francetravail": crawl_francetravail, "jobspipe": crawl_jobspipe, "accenture": crawl_accenture,
+            "pcsx": crawl_eightfold_pcsx, "renault": crawl_renault}

@@ -378,3 +378,117 @@ def test_linkedin_s_reader_goes_on_in_a_fresh_tab_when_its_tab_crashes(monkeypat
             list(boards._linkedin_semantic(Notes(), boards.LI_ACCOUNT_URL, CFG(), set(), ScanState(), open_page=open_page))
     finally:
         srv.shutdown()
+
+
+def test_a_blocked_company_s_offers_are_searched_on_indeed_by_its_name_and_only_its_own_are_kept(monkeypatch):
+    """11 Dec 2026: 22 Workday sites refused the app (Workday's challenge to Python clients), and Inetum, Equans, Acensi
+    (403/406 anti-bot pages): never got around. Each company's offers are searched on Indeed, ONE search with its name and
+    every keyword ('company:"Airbus" (...)': 41 Airbus offers live); another company's offer is never taken for its."""
+    pytest.importorskip("jobspy")
+    from jobfinder import crawler
+    from jobfinder.web import AccessError, RobotsRefused
+    assert boards.company_name("https://ag.wd3.myworkdayjobs.com/Airbus") == "Airbus"
+    assert boards.company_name("https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite") == "NVIDIA"
+    assert boards.company_name("https://murex.wd3.myworkdayjobs.com/MurexCareerPage1") == "Murex"
+    assert boards.company_name("https://arianegroup.wd3.myworkdayjobs.com/fr-FR/EXTERNALALL") == "ArianeGroup"
+    assert boards.company_name("https://www.inetum.com/fr/accueil/carrieres/jobs.html") == "Inetum"
+    assert boards.company_name("https://www.welcometothejungle.com/en/companies/dxo/jobs") == "DXO"
+    assert boards.company_name("https://www.glassdoor.fr/Emploi/stage-ia.htm") == ""  # a job board's search: no company
+    assert boards.same_employer("AIRBUS PROTECT", "Airbus") and boards.same_employer("Groupe OPEN", "Groupe Open")
+    assert boards.same_employer("NEOSOFT", "Neo-Soft") and not boards.same_employer("OpenClassrooms", "Groupe Open")
+    asked = []
+
+    def run(site, term, cfg, n):
+        asked.append((site, term, n))
+        posts = [_post(1, "AI Platform Engineer H/F", "indeed"), _post(2, "Data Scientist", "indeed"),
+                 _post(3, "Ingénieur IA Agentique", "indeed")]
+        posts[0].company, posts[1].company, posts[2].company = "Airbus", "Capgemini", "AIRBUS PROTECT"
+        return FakeScraper(), posts
+    monkeypatch.setattr(boards, "_jobspy", run)
+    monkeypatch.setattr(boards, "INDEED_PAUSE", 0)
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+
+    def blocked(f, url, cfg, known, st):
+        raise AccessError("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request")
+        yield
+    monkeypatch.setattr(crawler, "_crawl_source", blocked)
+    f, st = Notes(), ScanState()
+    jobs = [j for pg in crawler.crawl_source(f, "https://ag.wd3.myworkdayjobs.com/Airbus", CFG(), set(), st) for j in pg.jobs]
+    assert [j["title"] for j in jobs] == ["AI Platform Engineer H/F", "Ingénieur IA Agentique"]  # Capgemini's left out
+    assert asked == [("indeed", 'company:"Airbus" ("machine learning" OR "computer vision" OR "data scientist")', 150)]
+    assert st.platform.startswith("indeed (site blocked") and jobs[0]["provenance"] == "indeed-company"
+    # Indeed has none of its offers: the website stays blocked, with its own reason
+    monkeypatch.setattr(boards, "_jobspy", lambda *a: (FakeScraper(), []))
+    with pytest.raises(AccessError, match="Workday"):
+        list(crawler.crawl_source(Notes(), "https://ag.wd3.myworkdayjobs.com/Airbus", CFG(), set(), ScanState()))
+    # Indeed refuses: no other company is searched there for a while (never got around)
+    monkeypatch.setattr(boards, "_jobspy", lambda *a: (FakeScraper(error="HTTP 429 Too Many Requests"), []))
+    with pytest.raises(AccessError):
+        list(crawler.crawl_source(Notes(), "https://www.inetum.com/fr/carrieres", CFG(), set(), ScanState()))
+    monkeypatch.setattr(boards, "_jobspy", run)
+    f = Notes()
+    with pytest.raises(AccessError):
+        list(crawler.crawl_source(f, "https://ag.wd3.myworkdayjobs.com/Airbus", CFG(), set(), ScanState()))
+    assert any("not asked again" in n for n in f.notes)
+    # never for a job board's own search, nor when the boards' search is off, nor for robots.txt
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+    asked.clear()
+    for url, cfg in (("https://www.glassdoor.fr/Emploi/stage-ia.htm", CFG()), ("https://ag.wd3.myworkdayjobs.com/Airbus", CFG(jobspy=False))):
+        with pytest.raises(AccessError):
+            list(crawler.crawl_source(Notes(), url, cfg, set(), ScanState()))
+
+    def robots(f, url, cfg, known, st):
+        raise RobotsRefused("robots.txt closes it")
+        yield
+    monkeypatch.setattr(crawler, "_crawl_source", robots)
+    with pytest.raises(RobotsRefused):
+        list(crawler.crawl_source(Notes(), "https://ag.wd3.myworkdayjobs.com/Airbus", CFG(), set(), ScanState()))
+    assert asked == []
+
+
+def test_a_blocked_company_s_real_job_platform_is_found_from_where_its_indeed_offers_send_applicants(monkeypatch):
+    """11 Dec 2026: Inetum's site answers 406, but its 30 offers on Indeed all send applicants to SmartRecruiters 'Inetum2'
+    (the app had looked for 'inetum'): that board is read whole, and remembered (st.board) for the next scans. Workday
+    links are never followed (it refuses Python clients everywhere); a one-off link (1 Airbus offer of 30) is no board."""
+    pytest.importorskip("jobspy")
+    from jobfinder import crawler
+    from jobfinder.adapters import Page, _raw
+    from jobfinder.web import AccessError
+    sr = "https://jobs.smartrecruiters.com/Inetum2/7440001662604{}-data-scientist"
+    jobs = [{"apply_url": sr.format(i)} for i in range(5)] + [{"apply_url": "https://www.inetum.com/fr/jobs/1"}]
+    assert crawler.board_of_offers(jobs, "https://www.inetum.com/fr/accueil/carrieres/jobs.html") == ("smartrecruiters", "Inetum2")
+    wd = [{"apply_url": f"https://ag.wd3.myworkdayjobs.com/en-US/Airbus/job/Paris/AI_{i}"} for i in range(29)]
+    assert crawler.board_of_offers(wd + [{"apply_url": "https://airbus-flight-academy-europe.talentview.io/jobs/1"}],
+                                   "https://ag.wd3.myworkdayjobs.com/Airbus") is None
+    assert crawler.board_of_offers([{"apply_url": sr.format(1)}], "https://www.inetum.com/") is None  # one link: no board
+
+    def run(site, term, cfg, n):
+        posts = [_post(i, f"Data Scientist {i}", "indeed") for i in range(3)]
+        for i, p in enumerate(posts):
+            p.company, p.job_url_direct = "Inetum", sr.format(i)
+        return FakeScraper(), posts
+    monkeypatch.setattr(boards, "_jobspy", run)
+    monkeypatch.setattr(boards, "INDEED_PAUSE", 0)
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+
+    def blocked(f, url, cfg, known, st):
+        raise AccessError("access_restricted: HTTP 406 / anti-bot page")
+        yield
+    read = []
+
+    def smartrecruiters(f, arg, cfg, known, st):
+        read.append(arg)
+        yield Page("api", "https://api.smartrecruiters.com", [_raw(f"Offer {i}", f"https://jobs.smartrecruiters.com/Inetum2/{i}")
+                                                              for i in range(12)], ordered=False)
+    monkeypatch.setattr(crawler, "_crawl_source", blocked)
+    monkeypatch.setitem(crawler.ADAPTERS, "smartrecruiters", smartrecruiters)
+    f, st = Notes(), ScanState()
+    got = [j for pg in crawler.crawl_source(f, "https://www.inetum.com/fr/accueil/carrieres/jobs.html", CFG(), set(), st)
+           for j in pg.jobs]
+    assert read == ["Inetum2"] and len(got) == 12 and all("smartrecruiters" in j["url"] for j in got)  # the whole board
+    assert st.board == ("smartrecruiters", "Inetum2") and "found from its offers on Indeed" in st.platform
+    # the board gives nothing: the offers found on Indeed are kept
+    monkeypatch.setitem(crawler.ADAPTERS, "smartrecruiters", lambda *a: iter(()))
+    st = ScanState()
+    got = [j for pg in crawler.crawl_source(Notes(), "https://www.inetum.com/fr/carrieres", CFG(), set(), st) for j in pg.jobs]
+    assert len(got) == 3 and st.board is None and st.platform.startswith("indeed (site blocked")

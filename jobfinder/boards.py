@@ -13,6 +13,7 @@ and AI analysis as every other website's, and the same offer found on the compan
 from __future__ import annotations
 
 import re
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -142,6 +143,101 @@ def crawl_jobspy(f, url, cfg, known, st, run=_jobspy):
     if not found and len(stopped) == len(sites):
         raise AccessError("access_restricted: LinkedIn and Indeed refused the reading for now (" +
                           "; ".join(f"{k}: {v}" for k, v in stopped.items())[:200] + "), never got around")
+
+
+# --------------------------------------------------------------------------- a blocked company's offers, on Indeed
+# A company's career site that refuses the app (Workday's challenge to Python clients, a 403/406 anti-bot page) is never
+# got around: its offers are searched where the company also posts them, on Indeed, by its name and the profile's keywords
+# in ONE search ('company:"Airbus" ("data scientist" OR ...)': 41 Airbus offers on 11 Dec 2026, AI Platform Engineer,
+# Ingénieur IA Agentique...), and only the offers of that company are kept.
+COMPANY_RESULTS = 150
+INDEED_PAUSE = 2.0  # seconds between two companies' searches
+_INDEED_REST = {"until": 0.0, "last": 0.0}
+_LI_LOCK = threading.Lock()  # Indeed refused: no other company searched there for a while
+# Workday tenants whose address does not give the company's name (its site's name is 'External', 'EXTERNALALL'...)
+COMPANY_NAMES = {"ag": "Airbus", "alliancewd": "Renault", "arianegroup": "ArianeGroup", "analogdevices": "Analog Devices",
+                 "gevernova": "GE Vernova", "sec": "Samsung", "neosoft": "Neo-Soft", "open": "Groupe Open",
+                 "dxctechnology": "DXC Technology", "airliquidehr": "Air Liquide", "pernodricard": "Pernod Ricard"}
+_SITE_NOISE = re.compile(r"(?i)external\w*|careers?|carri[eè]res?|site|page\d*|jobs?|all|professional|global|hr|\d+")
+_NOT_NAME = {"groupe", "group", "sa", "sas", "se", "france", "the", "de", "la", "le"}
+
+
+def company_name(url: str, label: str = "") -> str:
+    """The company a blocked career site belongs to, as job boards write it ('' for a job board's own search page: it is
+    no company). Workday: its tenant's known name, else its site's ('NVIDIAExternalCareerSite' -> 'NVIDIA')."""
+    from urllib.parse import urlparse
+    from .store import company_from_url
+    from .urlclean import JOB_BOARDS
+    p = urlparse(url)
+    host, seg = (p.hostname or "").lower(), [x for x in p.path.split("/") if x]
+    if any(b in host for b in JOB_BOARDS) and not any(x in seg for x in ("companies", "entreprises", "company")):
+        return ""
+    if "myworkday" in host:
+        tenant = host.split(".")[0]
+        if tenant in COMPANY_NAMES:
+            return COMPANY_NAMES[tenant]
+        site = next((x for x in reversed(seg) if not re.fullmatch(r"[a-z]{2}-[A-Za-z]{2}", x)), "")
+        site = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", re.sub(r"([a-z])([A-Z])", r"\1 \2", site))
+        words = [w for w in re.split(r"[\s_\-]+", site) if w and not _SITE_NOISE.fullmatch(w)]
+        return " ".join(words) or tenant
+    return label or company_from_url(url)
+
+
+def same_employer(employer: str, name: str) -> bool:
+    """An offer's employer is that company ('AIRBUS PROTECT', 'Airbus UpNext SAS' for Airbus; 'Groupe OPEN' for Groupe Open),
+    never another one that only shares a word or starts the same ('OpenClassrooms' is not Open)."""
+    from .web import norm
+    e, n = norm(employer or ""), norm(name or "")
+    words = [w for w in re.findall(r"[a-z0-9&]+", n) if w not in _NOT_NAME] or re.findall(r"[a-z0-9&]+", n)
+    if not e or not words:
+        return False
+    if all(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", e) for w in words):
+        return True
+    glued, e_glued = "".join(words), re.sub(r"[^a-z0-9&]", "", e)
+    return len(glued) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(glued)}", re.sub(r"[^a-z0-9& ]", "", e)) is not None \
+        or (len(glued) >= 6 and e_glued.startswith(glued))
+
+
+def company_query(name: str, words) -> str:
+    return f'company:"{name}" (' + " OR ".join(f'"{w}"' for w in words) + ")"
+
+
+def crawl_company_on_indeed(f, url, name, cfg, known, st, run=None):
+    """A blocked company's offers on Indeed: one search with its name and every keyword of the profile, the scan's date
+    range; only the offers whose employer is that company. -> its pages; nothing when Indeed refuses (never got around)."""
+    run = run or _jobspy
+    words = keywords(cfg, MAX_KEYWORDS)
+    if not words or not name:
+        return
+    if time.time() < _INDEED_REST["until"]:
+        f.note("Indeed refused a search a few minutes ago: not asked again for this company")
+        return
+    wait = INDEED_PAUSE - (time.time() - _INDEED_REST["last"])
+    if wait > 0:
+        time.sleep(wait)
+    _INDEED_REST["last"] = time.time()
+    try:
+        sc, posts = run("indeed", company_query(name, words), cfg, COMPANY_RESULTS)
+        err = getattr(sc, "error", "") or ""
+    except Exception as e:  # noqa: BLE001
+        posts, err = [], str(e)
+    if err and _blocked(err):
+        _INDEED_REST["until"] = time.time() + 30 * 60
+        f.note(f"Indeed refuses more reading for now ({err[:80]}): never got around")
+    seen, jobs, others = set(known), [], 0
+    for p in posts:
+        raw = _raw_of(p, "indeed")
+        if not same_employer(raw["employer"], name):
+            others += 1  # another company's offer that names it
+            continue
+        if raw["url"] and normalize_url(raw["url"]) not in seen:
+            seen.add(normalize_url(raw["url"]))
+            raw["provenance"] = "indeed-company"
+            jobs.append(raw)
+    f.note(f"Indeed, {name}: {len(jobs)} offers of {name} for your keywords" + (f" ({others} of other companies left out)"
+                                                                                 if others else ""))
+    if jobs:
+        yield Page(f"indeed:{name}", url, jobs, ordered=False)
 
 
 # --------------------------------------------------------------------------- LinkedIn signed in, in the app's browser
@@ -460,7 +556,7 @@ def _linkedin_semantic(f, url, cfg, known, st, open_page=_browser_page):
     seen, found, memory = set(known), 0, load_cards()
     tally = {"pages": 0, "results": 0, "unwanted": 0, "known": 0, "clicked": 0, "no_id": 0}
     crashes, fresh_at = 0, 0
-    with sync_playwright() as pw:
+    with _LI_LOCK, sync_playwright() as pw:  # one LinkedIn reading at a time in the app's browser (sites read in parallel)
         br, page = open_page(pw)
 
         def reopen():

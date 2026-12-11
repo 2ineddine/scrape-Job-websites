@@ -21,7 +21,7 @@ from .classify import classify_location, is_boilerplate_title, location_from_tex
 from .sitefilters import filtered_url, own_date_filter, with_own_filters
 from .dates import _UPDATE_WORDS, _dayfirst, parse_date, text_publication_date
 from .config import HW_KEYWORDS_URL, utcnow
-from .boards import JOBSPY_URL, LI_ACCOUNT_URL, crawl_jobspy, crawl_linkedin_account
+from .boards import JOBSPY_URL, LI_ACCOUNT_URL, company_name, crawl_company_on_indeed, crawl_jobspy, crawl_linkedin_account
 from .urlclean import JOB_BOARDS, is_job_board
 from .web import PARSER, SCAN_BROWSERS, UA, AccessError, RobotsRefused, browser_guard, check_url, norm, normalize_url, syntactic_ok
 
@@ -1545,14 +1545,91 @@ _PLATFORM_HOSTS = re.compile(r"(?:^|\.)(?:myworkdayjobs\.com|myworkdaysite\.com|
 _TRANSIENT = re.compile(r"HTTP 5\d\d|HTTP 429|source_unreachable|Timeout", re.I)
 
 
+# Companies whose job platform refuses the app (Workday's challenge to Python clients) but whose own career site answers
+# it, checked on 11 Dec 2026: the blocked address is read there. Its offers are the same, on the company's own site.
+OWN_SITES = {
+    "nvidia.wd5.myworkdayjobs.com": "https://jobs.nvidia.com/careers",  # Eightfold (pcsx): 19 offers in France
+    "dxctechnology.wd1.myworkdayjobs.com": "https://careers.dxc.com/job-search-results/?compliment=France",  # its France filter
+    "alliancewd.wd3.myworkdayjobs.com": "https://www.renaultgroup.com/carrieres-renault/nos-offres-monde/",  # Renault's service
+    "kyndryl.wd5.myworkdayjobs.com":  # Avature: its search for France (2 offers in Courbevoie; none on Indeed)
+        "https://kyndryl.avature.net/en_US/careersmarketplace/SearchJobs/?semanticSearch=France&listFilterMode=1",
+}
+_NO_DISCOVERY = ("workday", "generic")  # Workday refuses Python clients wherever its boards are (its challenge, 26 Nov 2026)
+
+
+def board_of_offers(jobs, blocked_url):
+    """The job platform a company's offers on a job board send their applicants to (their 'apply' links): -> (platform,
+    its argument) when most of them go to ONE open platform the app reads, not on the blocked website's own host."""
+    from collections import Counter
+    blocked_host = (urlparse(blocked_url).hostname or "").lower()
+    found = Counter()
+    for j in jobs:
+        link = j.get("apply_url") or ""
+        if (urlparse(link).hostname or "").lower() in ("", blocked_host):
+            continue
+        plat = detect_from_url(link)
+        if plat and plat[0] in ADAPTERS and plat[0] not in _NO_DISCOVERY and not isinstance(plat[1], dict):
+            found[(plat[0], plat[1] if not isinstance(plat[1], list) else tuple(plat[1]))] += 1
+    if not found:
+        return None
+    (board, n), = found.most_common(1)
+    return board if n >= 2 and n * 2 >= len(jobs) else None
+
+
 def crawl_source(f, url, cfg, known, st):
     """Every offer of one website (see the module's docstring for the order of the readers). A job platform that failed for
     a passing reason (HTTP 503, a timeout) while nothing else found an offer makes the website FAIL with that reason, so
     the scan's second try reads it again; 'completed, no offer' would have hidden the failure (Parrot: Talentview 503)."""
     seen = 0
-    for pg in _crawl_source(f, url, cfg, known, st):
-        seen += len(pg.jobs) + pg.out + pg.seen
-        yield pg
+    try:
+        for pg in _crawl_source(f, url, cfg, known, st):
+            seen += len(pg.jobs) + pg.out + pg.seen
+            yield pg
+    except AccessError as blocked:
+        # the company's own site refuses the app (never got around): its offers are searched on Indeed by its name (when
+        # the boards' search is on); where those offers send their applicants shows the company's real job platform: read
+        # whole when it is an open one (Inetum: SmartRecruiters 'Inetum2', 11 Dec 2026), and remembered for the next scans.
+        # Still 'blocked', with its reason, when neither has any of its offers
+        own = None if seen or isinstance(blocked, RobotsRefused) or cfg.get("_own_site") else \
+            OWN_SITES.get((urlparse(url).hostname or "").lower())
+        if own:  # the company's own career site, which answers the app (its job platform refuses it)
+            f.note(f"this website refuses automated reading ({str(blocked)[:90]}): the company's own career site is read ({own})")
+            n = 0
+            try:
+                for pg in crawl_source(f, own, {**cfg, "_own_site": True}, known, st):
+                    n += len(pg.jobs) + pg.out + pg.seen
+                    yield pg
+            except Exception as e:  # noqa: BLE001 - its offers on Indeed next
+                f.note(f"its own career site could not be read ({str(e)[:100]})")
+            if n or st.skipped or st.abroad:  # read there (its offers left out by their title or place count too)
+                st.platform = f"{st.platform or 'generic'} (its platform refused: the company's own career site)"
+                return
+        name = "" if seen or isinstance(blocked, RobotsRefused) or not cfg.get("jobspy", True) else company_name(url)
+        if not name:
+            raise
+        f.note(f"this website refuses automated reading ({str(blocked)[:90]}): {name}'s offers are searched on Indeed")
+        pages = list(crawl_company_on_indeed(f, url, name, cfg, known, st))
+        board = board_of_offers([j for pg in pages for j in pg.jobs], url)
+        if board:
+            f.note(f"{name}'s offers on Indeed are taken from its {board[0]} board ('{board[1]}'): read whole there")
+            n = 0
+            try:
+                for pg in ADAPTERS[board[0]](f, board[1], cfg, known, st):
+                    n += len(pg.jobs) + pg.out + pg.seen
+                    yield pg
+            except Exception as e:  # noqa: BLE001 - the offers found on Indeed are kept
+                f.note(f"its {board[0]} board could not be read ({str(e)[:90]}): its offers on Indeed are kept")
+            if n:
+                st.platform, st.board = f"{board[0]} (site blocked: found from its offers on Indeed)", board
+                return
+        n = 0
+        for pg in pages:
+            n += len(pg.jobs) + pg.out
+            yield pg
+        if not n:
+            raise
+        st.platform = f"indeed (site blocked: {name}'s offers read on Indeed)"
+        return
     if st.platform_error and not (seen or st.skipped or st.abroad):
         raise ConnectionError(st.platform_error)
 
@@ -1710,8 +1787,13 @@ def _crawl_source(f, url, cfg, known, st):
                 for pg in ADAPTERS[name](f, arg, cfg, known, st):
                     found += len(pg.jobs)
                     yield pg
-            except AccessError:
-                raise
+            except AccessError as e:
+                # the platform refuses the app (Workday's challenge, 11 Dec 2026: Accenture's own page, rendered, lists its
+                # offers, their links go to Workday): the offers read on the company's own page are kept, never got around
+                if found or not st.held:
+                    raise
+                f.note(f"{name} refuses the app ({str(e)[:80]}): the offers read on the company's own page are kept")
+                st.platform = f"generic (its page; {name} refused)"
             except Exception as e:
                 f.note(f"{name} not readable ({str(e)[:100]}): the page's own offers are kept")
             if not found:  # the platform gave nothing: the page's own offers, cleaned like any page's

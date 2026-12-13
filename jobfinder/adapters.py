@@ -36,6 +36,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
@@ -2342,7 +2343,7 @@ def crawl_accenture(f, site, cfg, known, st):
 # service (/api/fetch/, GetWorkdayJobsList: the same query, kept in data/company_sites) for the offers it mirrors from
 # Workday, which refuses the app (11 Dec 2026: 290 offers in France, 100 a request, each with its date, city, contract)
 RENAULT_API = "https://www.renaultgroup.com/api/fetch/"
-_RENAULT_QUERY = __import__("pathlib").Path(__file__).parent / "data" / "company_sites" / "renaultgroup_jobs_list.json"
+_RENAULT_QUERY = Path(__file__).parent / "data" / "company_sites" / "renaultgroup_jobs_list.json"
 
 
 def _renault_arg(url):

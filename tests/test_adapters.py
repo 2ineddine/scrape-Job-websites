@@ -1,13 +1,13 @@
 """Offline tests of the platform adapters and detection, on answers shaped like the real ones (no network)."""
 import json
-import pytest
-
 from datetime import datetime, timedelta
+
+import pytest
+from bs4 import BeautifulSoup
 
 from jobfinder.adapters import (ScanState, _workday_arg, crawl_feed, crawl_icims, crawl_successfactors, crawl_wordpress,
                                 crawl_workday, detect_from_page, detect_from_url, embedded_jobs, feed_items, make_gate)
 from jobfinder.config import PROFILE_DEFAULT, run_config
-from bs4 import BeautifulSoup
 
 
 class R:

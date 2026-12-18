@@ -402,6 +402,8 @@ def read_outcome(s, url, status, found, listed, st):
     outcome = ("offers_found" if found else "nothing_in_range" if listed
                else "no_openings" if st.no_openings else "no_offers_detected")  # no_openings: the website says it has none
     note = ""
+    if not found and not listed and st.taken_over:
+        return "taken_over", f"the address now shows {st.taken_over}, not the company's site (its domain changed hands)"
     if whole and st.announced and listed < st.announced * 0.5:
         outcome, note = "partial", f"the website announces {st.announced} offers, {listed} were read"
     mem = s.get(SiteMemory, url)
@@ -445,8 +447,10 @@ def health_note(s, src, preset):
 
 
 # ---------------------------------------------------------------------------- websites that did not work, for the user
-PROBLEM_ORDER = ("Blocked", "Not reachable", "Page not found", "Website error", "Partly read", "No offer found",
-                 "Possibly incomplete", "Changed since the last scan", "Address moved", "Not reached")
+PROBLEM_ORDER = ("Blocked", "Not reachable", "Page not found", "Address taken over", "Website error", "Partly read",
+                 "No offer found", "Possibly incomplete", "Blocked, checked on Indeed", "Changed since the last scan",
+                 "Address moved", "Not reached")
+_ON_INDEED = "its offers searched on indeed instead"  # the reason's words when Indeed answered for a blocked website
 
 
 def _todo_blocked(why, respect_robots):
@@ -477,6 +481,9 @@ def site_problem(src, scan_finished=True, respect_robots=True):
     read normally (with or without offers in the date range)."""
     why = re.sub(r"^\s*access_restricted:\s*", "", src.last_error or "").strip()
     st_ = src.status or ""
+    if st_ == "blocked" and _ON_INDEED in why.lower():  # the company was searched all the same: covered, not broken
+        return ("Blocked, checked on Indeed", why, "Nothing to do: its own site refuses automated reading, so its offers "
+                "were searched on Indeed instead, and it had none new for you; its site is tried again at the next scan")
     if st_ == "blocked":
         return "Blocked", why or "access refused", _todo_blocked(why, respect_robots)
     if st_ == "failed":
@@ -499,6 +506,9 @@ def site_problem(src, scan_finished=True, respect_robots=True):
     if st_ == "not_started":
         return ("Not reached", "the scan stopped before this website (Stop button or 6-hour limit)",
                 "Start the scan again") if scan_finished else None
+    if src.outcome == "taken_over":
+        return ("Address taken over", why or "the address now shows another website",
+                "The company's site is no longer at this address: find its new career page and replace the address, or remove it")
     if src.outcome == "no_offers_detected":
         return ("No offer found", "the page was read but shows no job offer the app can recognise",
                 "Open the address: if it shows offers, the website has changed or loads them in another way; else it has none now")

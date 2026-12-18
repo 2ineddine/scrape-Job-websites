@@ -492,3 +492,72 @@ def test_a_blocked_company_s_real_job_platform_is_found_from_where_its_indeed_of
     st = ScanState()
     got = [j for pg in crawler.crawl_source(Notes(), "https://www.inetum.com/fr/carrieres", CFG(), set(), st) for j in pg.jobs]
     assert len(got) == 3 and st.board is None and st.platform.startswith("indeed (site blocked")
+
+
+def test_a_company_not_found_on_indeed_by_its_full_name_is_searched_once_more_by_its_own_words(monkeypatch):
+    """18 Dec 2026: Sii's site refuses the app (403); on Indeed 'Sii Group' gives 0 offers, 'Sii' gives 8 (Indeed writes the
+    employer 'SII'). The full name first (a short name alone, 'Open', would bring many other companies); found: no second
+    search."""
+    pytest.importorskip("jobspy")
+    assert boards.core_name("Sii Group") == "Sii" and boards.core_name("Groupe Open") == "Open"
+    assert boards.core_name("Airbus") == "" and boards.core_name("Groupe") == ""
+    asked = []
+
+    def run(site, term, cfg, n):
+        asked.append(term.split(" (")[0])
+        if term.startswith('company:"Sii"'):
+            p = _post(1, "Ingénieur IA Python LLM RAG (F/H)", "indeed")
+            p.company = "SII"
+            return FakeScraper(), [p]
+        return FakeScraper(), []
+    monkeypatch.setattr(boards, "_jobspy", run)
+    monkeypatch.setattr(boards, "INDEED_PAUSE", 0)
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+    jobs = [j for pg in boards.crawl_company_on_indeed(Notes(), "https://sii-group.com/en-FR/join-us", "Sii Group", CFG(),
+                                                         set(), ScanState()) for j in pg.jobs]
+    assert asked == ['company:"Sii Group"', 'company:"Sii"'] and [j["title"] for j in jobs] == ["Ingénieur IA Python LLM RAG (F/H)"]
+    asked.clear()
+    list(boards.crawl_company_on_indeed(Notes(), "https://ag.wd3.myworkdayjobs.com/Airbus", "Airbus", CFG(), set(), ScanState()))
+    assert asked == ['company:"Airbus"']  # no shorter name: one search
+
+
+def test_a_blocked_company_indeed_answered_for_is_reported_as_checked_there_not_as_never_searched(monkeypatch):
+    """16 Dec 2026: 13 Workday companies were 'Blocked' with 0 offers. Their offers WERE searched on Indeed, which answered:
+    none new for the profile in the 'Last 24 hours' range. The website stays blocked, with what Indeed answered in its
+    reason, and the report puts it apart ('Blocked, checked on Indeed', nothing to do); Indeed refusing is not 'checked'."""
+    pytest.importorskip("jobspy")
+    from types import SimpleNamespace as S
+    from jobfinder import crawler
+    from jobfinder.scan import PROBLEM_ORDER, site_problem
+    from jobfinder.web import AccessError
+    monkeypatch.setattr(boards, "INDEED_PAUSE", 0)
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+
+    def blocked(f, url, cfg, known, st):
+        raise AccessError("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request")
+        yield
+    monkeypatch.setattr(crawler, "_crawl_source", blocked)
+    monkeypatch.setattr(boards, "_jobspy", lambda *a: (FakeScraper(), []))
+    with pytest.raises(AccessError) as e:
+        list(crawler.crawl_source(Notes(), "https://ag.wd3.myworkdayjobs.com/Airbus", CFG(date_preset="Last 24 hours"), set(),
+                                  ScanState()))
+    why = str(e.value)
+    assert why.startswith("access_restricted: HTTP 429 - Workday") and why.endswith(
+        "its offers searched on Indeed instead: none for your keywords (last 24 hours)")
+    p = site_problem(S(status="blocked", outcome="", last_error=why, health=""))
+    assert p[0] == "Blocked, checked on Indeed" and p[2].startswith("Nothing to do")
+    assert PROBLEM_ORDER.index("Blocked, checked on Indeed") > PROBLEM_ORDER.index("Possibly incomplete")  # amber, not red
+    # its offers on Indeed were all found before (an earlier scan): said so
+    p1 = _post(1, "Machine Learning Engineer", "indeed")
+    p1.company = "Airbus"
+    monkeypatch.setattr(boards, "_jobspy", lambda *a: (FakeScraper(), [p1]))
+    st = ScanState()
+    assert list(boards.crawl_company_on_indeed(Notes(), "https://ag.wd3.myworkdayjobs.com/Airbus", "Airbus", CFG(),
+                                               {boards.normalize_url(p1.job_url)}, st)) == []
+    assert st.indeed_checked == "its offers searched on Indeed instead: 1 already found, none new for your keywords"
+    # Indeed refused the search: not checked, a plain 'Blocked'
+    monkeypatch.setattr(boards, "_jobspy", lambda *a: (FakeScraper(error="HTTP 429 Too Many Requests"), []))
+    with pytest.raises(AccessError) as e:
+        list(crawler.crawl_source(Notes(), "https://murex.wd3.myworkdayjobs.com/MurexCareerPage1", CFG(), set(), ScanState()))
+    assert "Indeed" not in str(e.value)
+    assert site_problem(S(status="blocked", outcome="", last_error=str(e.value), health=""))[0] == "Blocked"

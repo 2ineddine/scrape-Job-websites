@@ -71,7 +71,8 @@ def test_eightfold_create_time_and_detail():
                           "t_update": now, "canonicalPositionUrl": "https://st.eightfold.ai/careers/job/7"}]}})
     jobs = [j for pg in crawl_eightfold(f, "https://st.eightfold.ai", CFG(), set(), ScanState()) for j in pg.jobs]
     assert jobs[0]["date"].strftime("%Y-%m-%d") == TODAY and "vision par ordinateur" in jobs[0]["description"]
-    assert "location=France" in f.calls[0]
+    assert f.calls[0] == "https://st.eightfold.ai/careers"  # its page first: does it use Eightfold's newer service?
+    assert "location=France" in f.calls[1]
 
 
 def test_jibe_keeps_site_filters_and_reads_posted_date():
@@ -1772,6 +1773,15 @@ def test_offer_data_with_unescaped_quotes_and_company_pages_on_shared_sites():
     assert company_from_url("https://jobs.stationf.co/companies/joko-1") == "Joko"
     assert company_from_url("https://www.welcometothejungle.com/en/companies/dxo/jobs") == "DXO"
     assert company_from_url("https://www.hellowork.com/fr-fr/entreprises/-proxiad--86909.html") == "Proxiad"
+    # 18 Dec 2026: addresses replaced by the companies' job platforms keep the companies' names
+    assert company_from_url("https://careers.smartrecruiters.com/Inetum2") == "Inetum"
+    assert company_from_url("https://job-boards.greenhouse.io/quberesearchandtechnologies") == "Qube RT"
+    assert company_from_url("https://groupama-recrute.talent-soft.com/offre-de-emploi/liste-offres.aspx") == "Groupama"
+    assert company_from_url("https://offres.institutducerveau-icm.org/en/jobs") == "Institut du Cerveau (ICM)"
+    assert company_from_url("https://cmarkea-recrute.talent-soft.com/offre-de-emploi/liste-offres.aspx") == "Crédit Mutuel Arkéa"
+    assert company_from_url("https://www.recrutement.banque-france.fr/fr") == "Banque de France"
+    assert company_from_url("https://careers.werecruit.io/en/naver-labs-europe") == "Naver Labs Europe"
+    assert company_from_url("https://careers.expleo.com/fr/") == "Expleo"
     assert company_from_url("https://jobs.ashbyhq.com/arago") == "Arago"  # unchanged
 
 
@@ -3051,3 +3061,211 @@ def test_offers_read_on_a_company_s_page_are_kept_when_the_platform_they_link_re
     jobs = [j for pg in crawl_source(f, "https://www.acme.fr/carrieres/offres", {**CFG(), "jobspy": False}, set(), st) for j in pg.jobs]
     assert len(jobs) == 12 and "workday refused" in st.platform
     assert any("the offers read on the company's own page are kept" in n for n in f.notes)
+
+
+_CASINO = ("<html><head><title>Casino en ligne sans KYC - Jouer sans vérification</title></head><body>"
+           "<h1>Les meilleurs casinos en ligne</h1>" + "<p>Bonus de bienvenue, retraits rapides.</p>" * 30 + "</body></html>")
+
+
+def test_an_address_now_showing_another_business_is_reported_as_taken_over_without_the_ai_browser(monkeypatch):
+    # tuito.fr on 18 Dec 2026: the company's domain now shows an online casino. It was read as 'No offer found' after 41 s
+    # of AI browser; the user is now told that the address changed hands
+    from jobfinder import browser, crawler, pagereader
+    from jobfinder.crawler import crawl_source, taken_over
+    from jobfinder.scan import read_outcome, site_problem
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(pagereader, "read_page", lambda *a, **k: iter(()))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    started = []
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: started.append(1) or iter(()))
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    st = ScanState()
+    jobs = [j for pg in crawl_source(F({"tuito.fr": _CASINO}), "https://tuito.fr/", {**CFG(), "_keys": {}}, set(), st)
+            for j in pg.jobs]
+    assert jobs == [] and not started and st.taken_over == "an online casino or betting site"
+    outcome, note = read_outcome(type("S", (), {"get": lambda self, *a: None, "add": lambda self, x: None})(),
+                                 "https://tuito.fr/", "completed", 0, 0, st)
+    assert outcome == "taken_over" and "online casino" in note
+    src = type("Src", (), {"status": "completed", "outcome": outcome, "last_error": note, "health": ""})()
+    problem, why, todo = site_problem(src)
+    assert problem == "Address taken over" and "online casino" in why and "new career page" in todo
+    soup = lambda h: BeautifulSoup(h, "html.parser")
+    assert taken_over(soup("<title>example.fr - Ce nom de domaine est à vendre</title>")) == "a domain name for sale or parked"
+    # a real employer named Casino, and a career page mentioning a casino client, are career pages
+    assert taken_over(soup("<title>Groupe Casino recrute</title><h1>Nos offres d'emploi chez Casino</h1>")) == ""
+    assert taken_over(soup("<title>Careers</title><h2>Data engineer for a casino resort group</h2>")) == ""
+    # a betting company's own career page speaks of jobs: never 'taken over', whatever its trade
+    assert taken_over(soup("<title>Carrières | Betclic</title><h1>Paris sportifs en ligne : rejoignez-nous</h1>")) == ""
+    assert taken_over(soup("<title>Sports betting jobs</title><h1>Online casino careers</h1>")) == ""
+
+
+def test_a_website_out_of_service_for_everyone_fails_with_a_passing_error_and_is_read_again(monkeypatch):
+    import pytest
+    # Crédit Mutuel's recruitment site on 18 Dec 2026: every page says 'Notre site rencontre un problème technique', to any
+    # browser. On 16 Dec it was 'Possibly incomplete: 0 offers read, usually about 300' after 41 s of AI browser
+    from jobfinder import browser, crawler, pagereader
+    from jobfinder.crawler import crawl_source, out_of_service
+    from jobfinder.scan import _RETRY, site_problem
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(pagereader, "read_page", lambda *a, **k: iter(()))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    started = []
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: started.append(1) or iter(()))
+    down = ("<html><head><title>Problème technique - Crédit Mutuel Recrutement</title></head><body><h1>Problème technique</h1>"
+            "<p>Notre site rencontre un problème technique. Veuillez réessayer ultérieurement.</p>"
+            "<a href='/fr/index.html'>Retour à la page d'accueil</a></body></html>")
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    u = "https://recrutement.creditmutuel.fr/fr/nos_offres.html"
+    with pytest.raises(ConnectionError, match="HTTP 503 - the website is out of service") as e:
+        list(crawl_source(F({"creditmutuel.fr": down}), u, {**CFG(), "_keys": {}}, set(), ScanState()))
+    assert not started and _RETRY.search(str(e.value))  # read again at the scan's second try
+    src = type("Src", (), {"status": "failed", "outcome": "", "last_error": str(e.value), "health": ""})()
+    assert site_problem(src)[0] == "Website error"
+    soup = lambda h: BeautifulSoup(h, "html.parser")
+    assert out_of_service(soup("<title>Site en maintenance</title><p>Nous revenons vite.</p>")).startswith("site en maintenance")
+    assert out_of_service(soup("<p>Service temporarily unavailable. Please try again later.</p>")) != ""
+    # a career page with a maintenance job, or a long page mentioning a 'problème technique', is no outage
+    assert out_of_service(soup("<title>Nos offres</title><h2>Technicien de maintenance H/F</h2>")) == ""
+    for job in ("Technicien en maintenance industrielle H/F", "Ingénieur en maintenance aéronautique",
+                "Gestionnaire des incidents techniques", "Responsable maintenance en cours de recrutement"):
+        assert out_of_service(soup(f"<title>Recrutement</title><h1>{job}</h1><p>Paris, CDI</p>")) == "", job
+    assert out_of_service(soup("<title>Offre</title><p>" + "Résoudre tout problème technique en production. " * 80 + "</p>")) == ""
+
+
+def test_a_wp_job_manager_site_is_read_through_its_list_service_and_an_empty_one_says_so(monkeypatch):
+    # Cosmo Tech, 18 Dec 2026: its offers are loaded by the WP Job Manager plugin's script; the plugin's list service says
+    # 'found_jobs': false. It was 'No offer found' after 53 s of AI browser; it is now a website with no offer at the moment
+    from datetime import datetime, timedelta
+    from jobfinder import browser, crawler, pagereader
+    from jobfinder.adapters import crawl_wpjm, detect_from_page
+    from jobfinder.crawler import crawl_source
+    from jobfinder.scan import read_outcome, site_problem
+    page = ('<html><head><link rel="stylesheet" href="https://cosmotech.com/wp-content/plugins/wp-job-manager/assets/dist/'
+            'css/job-listings.css"></head><body><h1>Join Us</h1><div class="job_listings"></div>'
+            + "<p>Our culture and values.</p>" * 30 + "</body></html>")
+    assert detect_from_page(None, "https://cosmotech.com/join-us/", page) == ("wpjm", "https://cosmotech.com")
+    recent = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    listing = ('<li class="post-41 job_listing type-job_listing"><a href="https://cosmotech.com/job/data-scientist/">'
+               '<div class="position"><h3>Data Scientist - Simulation</h3></div><div class="location">Lyon</div>'
+               f'<ul class="meta"><li class="date"><time datetime="{recent}">Posted 2 days ago</time></li></ul></a></li>')
+    f = FakeFetcher({"jm-ajax/get_listings": {"found_jobs": True, "max_num_pages": 1, "html": listing},
+                     "/job/data-scientist/": "<html><h1>Data Scientist - Simulation</h1><p>" + "Simulation and ML. " * 40 + "</p></html>"})
+    jobs = [j for pg in crawl_wpjm(f, "https://cosmotech.com", CFG(), set(), ScanState()) for j in pg.jobs]
+    assert [(j["title"], j["location"], j["url"]) for j in jobs] == [
+        ("Data Scientist - Simulation", "Lyon", "https://cosmotech.com/job/data-scientist/")]
+    assert jobs[0]["date"].strftime("%Y-%m-%d") == recent and "Simulation and ML" in jobs[0]["description"]
+    # no offer now: the website says so, no AI browser
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(pagereader, "read_page", lambda *a, **k: iter(()))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    started = []
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: started.append(1) or iter(()))
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    st = ScanState()
+    empty = {"found_jobs": False, "max_num_pages": 0, "html": '<li class="no_job_listings_found">There are currently no vacancies.</li>'}
+    got = [j for pg in crawl_source(F({"jm-ajax/get_listings": empty, "cosmotech.com/join-us": page}), "https://cosmotech.com/join-us/",
+                                    {**CFG(), "_keys": {}}, set(), st) for j in pg.jobs]
+    assert got == [] and not started and st.no_openings == "its job list (WP Job Manager) has no offer now"
+    outcome, _ = read_outcome(type("S", (), {"get": lambda self, *a: None, "add": lambda self, x: None})(),
+                              "https://cosmotech.com/join-us/", "completed", 0, 0, st)
+    src = type("Src", (), {"status": "completed", "outcome": outcome, "last_error": "", "health": ""})()
+    assert outcome == "no_openings" and site_problem(src) is None
+
+
+def test_a_job_platform_s_no_career_site_answer_is_a_page_not_found(monkeypatch):
+    # XXII, 18 Dec 2026: 'xxii-group.welcomekit.co' answers HTTP 200 with 'No career website for xxii-group.welcomekit.co.'
+    # (the company publishes on Welcome to the Jungle only). It was 'No offer found' after 29 s of AI browser
+    import pytest
+    from jobfinder import browser, crawler, pagereader
+    from jobfinder.crawler import crawl_source
+    from jobfinder.scan import site_problem
+    monkeypatch.setattr(crawler, "render_js", lambda f, url, cfg: (None, []))
+    monkeypatch.setattr(pagereader, "read_page", lambda *a, **k: iter(()))
+    monkeypatch.setattr(crawler, "suggest_page", lambda f, url: "")
+    started = []
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: started.append(1) or iter(()))
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+    with pytest.raises(ConnectionError, match="HTTP 404 - the job platform has no career site") as e:
+        list(crawl_source(F({"xxii-group.welcomekit.co": "No career website for xxii-group.welcomekit.co."}),
+                          "https://xxii-group.welcomekit.co/", {**CFG(), "_keys": {}}, set(), ScanState()))
+    assert not started
+    src = type("Src", (), {"status": "failed", "outcome": "", "last_error": str(e.value), "health": ""})()
+    assert site_problem(src)[0] == "Page not found"
+
+
+def test_a_company_page_whose_job_platform_refuses_and_that_has_no_offer_of_its_own_is_blocked_and_searched_on_indeed(monkeypatch):
+    """Banque de France, 16 Dec 2026: its page links its Workday board only. Workday refused the app; 3 links of the page
+    were taken for offers and left out by their title, and the website was 'completed' with nothing: its offers were never
+    searched anywhere else. It is now blocked with Workday's reason, so its offers are searched on Indeed (18 Dec 2026: 1
+    machine-learning offer). A page with offers of its own (kept, or dated out of the range) stays read as before, and the
+    AI browser still reads an empty page where it did."""
+    import pytest
+    from jobfinder import boards, browser, crawler
+    from jobfinder.adapters import Page
+    from jobfinder.web import AccessError
+    url = "https://www.recrutement.banque-france.fr/fr"
+    monkeypatch.setattr(crawler, "detect_platform", lambda f, u, st=None: ("workday", {"tenant": "bdf"}))
+
+    def refused(f, arg, cfg, known, st):
+        raise AccessError("access_restricted: HTTP 429 - Workday's anti-bot protection refused every request")
+        yield
+    monkeypatch.setitem(crawler.ADAPTERS, "workday", refused)
+    for fn in ("crawl_sitemap", "crawl_pdfs"):
+        monkeypatch.setattr(crawler, fn, lambda *a, **k: iter(()))
+    monkeypatch.setattr(crawler, "company_board_page", lambda f, u: "")
+    monkeypatch.setattr(crawler, "guess_board", lambda f, u: None)
+    monkeypatch.setattr(crawler, "find_board", lambda f, u: None)
+    started = []
+    monkeypatch.setattr(browser, "crawl_ai", lambda *a, **k: started.append(1) or iter(()))
+
+    class F(FakeFetcher):
+        def robots_ok(self, url):
+            return True
+
+    def page(jobs=(), skipped=0, out=0):
+        def gen(f, u, cfg, known, st):
+            st.skipped += skipped
+            yield Page(u, u, list(jobs), out=out)
+        return gen
+    # its 3 links left out by their title are all the page has: blocked, with Workday's reason
+    monkeypatch.setattr(crawler, "crawl_generic", page(skipped=3))
+    with pytest.raises(AccessError, match="Workday"):
+        list(crawler._crawl_source(F({}), url, {**CFG(), "_keys": {}}, set(), ScanState()))
+    assert not started
+    # nothing at all, no AI keys: blocked too
+    monkeypatch.setattr(crawler, "crawl_generic", lambda *a: iter(()))
+    with pytest.raises(AccessError, match="Workday"):
+        list(crawler._crawl_source(F({}), url, CFG(), set(), ScanState()))
+    # nothing at all with AI keys: the AI browser reads the page, as before
+    list(crawler._crawl_source(F({}), url, {**CFG(), "_keys": {}}, set(), ScanState()))
+    assert started == [1]
+    # offers of its own on the page, or dated before the range: read, not blocked
+    job = {"title": "Data Scientist H/F", "url": "https://www.recrutement.banque-france.fr/fr/offre/1", "date": None}
+    monkeypatch.setattr(crawler, "crawl_generic", page(jobs=[job]))
+    assert [j["title"] for pg in crawler._crawl_source(F({}), url, CFG(), set(), ScanState()) for j in pg.jobs] == ["Data Scientist H/F"]
+    monkeypatch.setattr(crawler, "crawl_generic", page(out=2))
+    list(crawler._crawl_source(F({}), url, CFG(), set(), ScanState()))
+    # the whole reading: its offers searched on Indeed by its name
+    monkeypatch.setattr(crawler, "crawl_generic", page(skipped=3))
+    monkeypatch.setattr(boards, "INDEED_PAUSE", 0)
+    monkeypatch.setitem(boards._INDEED_REST, "until", 0.0)
+    asked = []
+    monkeypatch.setattr(crawler, "crawl_company_on_indeed", lambda f, u, name, cfg, known, st: asked.append(name) or iter(
+        [Page(f"indeed:{name}", u, [{**job, "title": "Hybridation machine learning et optimisation", "url": "https://fr.indeed.com/viewjob?jk=1"}],
+              ordered=False)]))
+    st = ScanState()
+    jobs = [j for pg in crawler.crawl_source(F({}), url, {**CFG(), "_keys": {}}, set(), st) for j in pg.jobs]
+    assert asked == ["Banque de France"] and [j["title"] for j in jobs] == ["Hybridation machine learning et optimisation"]
+    assert st.platform.startswith("indeed (site blocked") and not started[1:]

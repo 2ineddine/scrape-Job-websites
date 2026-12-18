@@ -16,6 +16,9 @@ one, because it gives the exact publication date, the location and the full desc
                                                 company name and checked: guess_board)
   phenom           Phenom career sites          /widgets search API ('postedDate'), France facet
   eightfold        *.eightfold.ai               /api/apply/v2/jobs ('t_create') + detail
+                   (or Eightfold's newer pcsx service when the site's page uses it)
+  oracle           Oracle Recruiting Cloud      recruitingCEJobRequisitions ('PostedDate', France facet) + details
+  wpjm             WP Job Manager (WordPress)   /jm-ajax/get_listings/ (publication date) + job page
   jibe             Jibe career sites            /api/jobs sorted by 'posted_date'
   workable         apply.workable.com           v3 list ('published') + v2 detail
   talentview       *.talentview.io (iframe)     campaign list ('last_activation_at')
@@ -83,6 +86,10 @@ class ScanState:
     moved: str = ""  # the page is gone and the website's home page links its career page: this address is read instead
     order: list = field(default_factory=list)  # the dates of the website's offers in list order (see date_order)
     no_openings: str = ""  # the website's own words for its empty list ('We have no job openings at the moment!')
+    taken_over: str = ""  # what the address shows instead of the company's site ('an online casino': its domain was sold)
+    out_of_service: str = ""  # the website's own words for its outage ('Notre site rencontre un problème technique')
+    no_site: str = ""  # the job platform's own words: no career site at this address (a page not found, said with 200)
+    indeed_checked: str = ""  # a blocked website's company searched on Indeed, which answered with none of its offers to add
     # the job platform found from the company's name that gave its offers (Sia Partners, Valtech, Quobly: their own page
     # shows none): remembered, read first at the next scans; board_failed: the remembered one gave nothing (forgotten)
     board: tuple | None = None
@@ -1515,7 +1522,16 @@ def crawl_phenom(f, a, cfg, known, st):
 
 def crawl_eightfold(f, origin, cfg, known, st):
     """*.eightfold.ai: /api/apply/v2/jobs (10 per page, France location); 't_create' is the posting date, the detail
-    call gives the description."""
+    call gives the description. A site moved to Eightfold's newer service is read with it: its page says so
+    (STMicroelectronics, 18 Dec 2026: the old service answers 403, the newer one gives 239 offers in France)."""
+    try:
+        page = f.get(f"{origin}/careers")
+        newer = _pcsx_arg(page.url, page.text)
+    except Exception:  # noqa: BLE001 - the page is only looked at for this; the old service says what it says
+        newer = None
+    if newer:
+        yield from crawl_eightfold_pcsx(f, newer, cfg, known, st)
+        return
     budget, start, num = _Budget(cfg, st), 0, 10
     loc = "&location=France" if _wants_france(cfg) else ""
     for _ in range(cfg["max_pages"]):
@@ -1551,11 +1567,14 @@ def crawl_eightfold(f, origin, cfg, known, st):
 
 def _pcsx_arg(url, html):
     """Eightfold's newer career sites on the company's own address (jobs.nvidia.com, 11 Dec 2026): the page asks
-    /api/pcsx/search. -> 'origin|domain' (the company's domain, which the service asks for)."""
+    /api/pcsx/search. -> 'origin|domain' (the company's domain, which the service asks for). The page's 'pcsx-data'
+    names it (stmicroelectronics.eightfold.ai: 'stmicroelectronics.com'); else the address's own domain."""
     if not (re.search(r"\bpcsx", html) and "eightfold" in html.lower()):
         return None
+    at = html.find('id="pcsx-data"')
+    named = re.search(r'"domain"\s*:\s*"([a-z0-9-]+(?:\.[a-z0-9-]+)+)"', unescape(html[at:at + 2000])) if at >= 0 else None
     host = (urlparse(url).hostname or "").lower()
-    return f"{_origin(url)}|{'.'.join(host.split('.')[-2:])}"
+    return f"{_origin(url)}|{named[1] if named else '.'.join(host.split('.')[-2:])}"
 
 
 def crawl_eightfold_pcsx(f, arg, cfg, known, st):
@@ -1591,6 +1610,111 @@ def crawl_eightfold_pcsx(f, arg, cfg, known, st):
         yield Page(f"start={start}", r.url, jobs, total=-(-count // num) or None, ordered=True)
         start += num
         if len(posts) < num or start >= count:
+            return
+    st.truncated = True
+
+
+# Oracle Recruiting Cloud: the service its career pages ask (Expleo, 18 Dec 2026: careers.expleo.com links there, 435
+# offers in France; its former iCIMS site answers 504)
+_ORACLE_SITE = re.compile(r"/hcmUI/CandidateExperience/([a-z]{2}(?:[-_][A-Za-z]{2})?)/sites/([\w-]+)")
+_ORACLE_API = "/hcmRestApi/resources/latest/"
+_ORACLE_TEXT = ("ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr")
+
+
+def _oracle_arg(url):
+    """'https://x.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/fr/sites/Expleo/jobs' -> 'origin|site|language'."""
+    p = urlparse(url)
+    m = _ORACLE_SITE.search(p.path)
+    if not (m and (p.hostname or "").lower().endswith(".oraclecloud.com")):
+        return None
+    return f"{_origin(url)}|{m[2]}|{m[1]}"
+
+
+def _oracle_site_number(f, origin, site, lang):
+    """The site's number ('CX_1001'), which the service asks for: the address names the site so, or its page says it."""
+    if re.fullmatch(r"CX_\d+", site):
+        return site
+    m = re.search(r"\b(CX_\d+)\b", f.get(f"{origin}/hcmUI/CandidateExperience/{lang}/sites/{site}/jobs").text)
+    return m[1] if m else site
+
+
+def crawl_oracle(f, arg, cfg, known, st):
+    """Oracle Recruiting Cloud: recruitingCEJobRequisitions, 200 a page, newest first ('PostedDate'), France asked by its
+    entry in the site's own list of places; recruitingCEJobRequisitionDetails gives the description."""
+    origin, site, lang = arg.split("|")
+    number = _oracle_site_number(f, origin, site, lang)
+    budget, offset, num = _Budget(cfg, st), 0, 200
+    finder = f"findReqs;siteNumber={number},facetsList=LOCATIONS,sortBy=POSTING_DATES_DESC"
+    reqs = f"{origin}{_ORACLE_API}recruitingCEJobRequisitions?onlyData=true&expand=requisitionList.secondaryLocations&finder="
+    if _wants_france(cfg):
+        facets = ((f.get(f"{reqs}{finder},limit=1").json().get("items") or [{}])[0].get("locationsFacet")) or []
+        fr = next((x.get("Id") for x in facets if norm(str(x.get("Name") or "")) == "france"), None)
+        finder += f",selectedLocationsFacet={fr}" if fr else ""
+    for _ in range(cfg["max_pages"]):
+        r = f.get(f"{reqs}{finder},limit={num},offset={offset}")
+        it = (r.json().get("items") or [{}])[0]
+        posts, total, jobs = it.get("requisitionList") or [], int(it.get("TotalJobsCount") or 0), []
+        for q in posts:
+            u = f"{origin}/hcmUI/CandidateExperience/{lang}/sites/{site}/job/{q.get('Id')}"
+            places = [q.get("PrimaryLocation") or ""] + [s.get("Name") or "" for s in q.get("secondaryLocations") or []]
+            raw = _raw(q.get("Title") or "", u, location=" ; ".join(dict.fromkeys(p for p in places if p)),
+                       department=q.get("JobFamily") or q.get("Department") or "", platform_id=str(q.get("Id") or ""),
+                       employment_type=q.get("JobType") or q.get("ContractType") or "",
+                       remote_hint=(str(q.get("WorkplaceTypeCode") or "").upper() == "ORA_REMOTE") or None,
+                       description=html_to_text(q.get("ShortDescriptionStr") or ""), conf=0.85, provenance="oracle-api",
+                       **_date(q.get("PostedDate"), "oracle PostedDate", 0.85))
+            if normalize_url(u) not in known and worth_opening(cfg, raw) and budget.take():
+                try:
+                    det = f.get(f"{origin}{_ORACLE_API}recruitingCEJobRequisitionDetails?expand=all&onlyData=true&finder="
+                                f'ById;Id="{q.get("Id")}",siteNumber={number}').json()
+                    d = (det.get("items") or [{}])[0]
+                    text = "\n".join(html_to_text(d.get(k) or "") for k in _ORACLE_TEXT).strip()
+                    raw.update(description=text[:15000] or raw["description"], conf=0.9)
+                except AccessError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the offer is kept with its list data
+                    f.note(f"oracle detail failed {q.get('Id')}: {e}")
+            jobs.append(raw)
+        yield Page(f"offset={offset}", r.url, jobs, total=-(-total // num) or None, ordered=True, sorted=True)
+        offset += num
+        if len(posts) < num or offset >= total:
+            return
+    st.truncated = True
+
+
+# WP Job Manager (a WordPress plugin many small companies list their offers with): its list service
+def _wpjm_arg(url, html):
+    """The page uses WP Job Manager (Cosmo Tech, 18 Dec 2026: its offers are loaded by the plugin's script) -> its site."""
+    return _origin(url) if re.search(r"/plugins/wp-job-manager/", html) else None
+
+
+def crawl_wpjm(f, origin, cfg, known, st):
+    """/jm-ajax/get_listings/ (newest first): 'found_jobs' says whether the website has offers now; its list gives each
+    offer's link, title, place and publication date (<time datetime>), the offer's page its description. No offer: said
+    as the website's own words (st.no_openings), never taken for an unreadable page."""
+    budget = _Budget(cfg, st)
+    for page in range(1, cfg["max_pages"] + 1):
+        r = f.get(f"{origin}/jm-ajax/get_listings/?" + urlencode({"per_page": 50, "page": page, "orderby": "date",
+                                                                  "order": "DESC"}))
+        data = r.json()
+        if not data.get("found_jobs"):
+            if page == 1:
+                st.no_openings = "its job list (WP Job Manager) has no offer now"
+            return
+        jobs = []
+        for li in BeautifulSoup(data.get("html") or "", PARSER).select("li[class*=job_listing]"):
+            a = li.find("a", href=True)
+            link = urljoin(origin + "/", a["href"]) if a else ""
+            if not syntactic_ok(link) or "no_job_listings" in " ".join(li.get("class") or []):
+                continue
+            head, place, when = li.find(["h3", "h2", "h4"]) or a, li.select_one(".location"), li.find("time")
+            raw = _raw(head.get_text(" ", strip=True), link, location=place.get_text(" ", strip=True) if place else "",
+                       conf=0.8, provenance="wp-job-manager",
+                       **_date(when.get("datetime") if when else None, "wp job manager publish date", 0.85))
+            jobs.append(raw if normalize_url(link) in known else _open_detail(f, cfg, raw, budget))
+        pages = int(data.get("max_num_pages") or 1)
+        yield Page(f"wpjm:{page}", r.url, jobs, total=pages, ordered=True, sorted=True)
+        if page >= pages or not jobs:
             return
     st.truncated = True
 
@@ -2052,6 +2176,8 @@ def detect_from_url(url):
         return "workable", seg[0]
     if host.endswith(".icims.com"):
         return "icims", url
+    if _oracle_arg(url):
+        return "oracle", _oracle_arg(url)
     if host.endswith(".softy.pro") and host.split(".")[0] not in _VENDOR_SUB | {"recrutement", "sc"}:
         return "softy", _origin(url)
     return None
@@ -2158,6 +2284,13 @@ def detect_from_page(f, url, html):
                 and re.search(r"\b(?:rss|atom|flux)\b", a.get_text(" ", strip=True) + " " + (a.get("title") or ""), re.I)
                 and not re.search(r"comment", path, re.I) and syntactic_ok(href)):
             return "rss", (href, "rss")
+    # the platforms added on 18 Dec 2026, asked only when nothing above was found: a page any older check recognised keeps
+    # its reader (a WordPress site with the WP Job Manager plugin installed but its offers on another platform)
+    oracle = re.search(r"https://[\w.-]+\.oraclecloud\.com/hcmUI/CandidateExperience/[^\"'<>\s]+", html)
+    if oracle and _oracle_arg(oracle[0]):  # its link, in the page's links or scripts (Expleo)
+        return "oracle", _oracle_arg(oracle[0])
+    if _wpjm_arg(url, html):  # its offers loaded by the plugin's script (Cosmo Tech)
+        return "wpjm", _wpjm_arg(url, html)
     return None
 
 
@@ -2390,4 +2523,5 @@ ADAPTERS = {"greenhouse": crawl_greenhouse, "lever": crawl_lever, "ashby": crawl
             "phenom": crawl_phenom, "eightfold": crawl_eightfold, "jibe": crawl_jibe, "workable": crawl_workable,
             "talentview": crawl_talentview, "softy": crawl_softy, "personio": crawl_personio,
             "francetravail": crawl_francetravail, "jobspipe": crawl_jobspipe, "accenture": crawl_accenture,
-            "pcsx": crawl_eightfold_pcsx, "renault": crawl_renault}
+            "pcsx": crawl_eightfold_pcsx, "renault": crawl_renault, "oracle": crawl_oracle,
+            "wpjm": crawl_wpjm}

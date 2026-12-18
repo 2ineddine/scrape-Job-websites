@@ -431,7 +431,7 @@ def problems_panel(running):
         items = [r for r in rows if r["problem"] == k]
         if not items:
             continue
-        dot = "red" if k in PROBLEM_ORDER[:4] else "grey" if k == "Not reached" else "amber"
+        dot = "red" if k in PROBLEM_ORDER[:5] else "grey" if k == "Not reached" else "amber"
         lis = "".join(f'<li><a href="{esc(r["address"], quote=True)}" target="_blank" rel="noopener noreferrer">{esc(r["website"])}</a>'
                       + (f' <span class="jf-prob-file">· {esc(r["file"])}</span>' if r["file"] else "")
                       + f'<div class="jf-prob-why">{esc(r["why"])}</div><div class="jf-prob-do">→ {esc(r["what_to_do"])}</div></li>'

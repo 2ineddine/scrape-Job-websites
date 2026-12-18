@@ -395,7 +395,8 @@ def test_eightfold_s_newer_career_sites_are_read_with_their_dates_and_descriptio
 
 def test_a_blocked_platform_address_is_read_on_the_company_s_own_career_site(monkeypatch):
     """11 Dec 2026: NVIDIA's, DXC's and Kyndryl's Workday boards refuse the app; their own career sites answer it. The
-    blocked address is read there (OWN_SITES); offers left out by their title still mean the site was read."""
+    address is read there FIRST (OWN_SITES), Workday never asked (16 Dec: Renault's Workday read first spent Workday's
+    patience, 13 other Workday websites refused); offers left out by their title still mean the site was read."""
     from jobfinder import crawler
     from jobfinder.adapters import Page, ScanState, _raw
     from jobfinder.web import AccessError
@@ -418,8 +419,8 @@ def test_a_blocked_platform_address_is_read_on_the_company_s_own_career_site(mon
     st = ScanState()
     jobs = [j for pg in crawler.crawl_source(N(), "https://acme.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), st)
             for j in pg.jobs]
-    assert read == ["https://acme.wd3.myworkdayjobs.com/External", "https://jobs.acme.com/careers"] and len(jobs) == 1
-    assert "the company's own career site" in st.platform
+    assert read == ["https://jobs.acme.com/careers"] and len(jobs) == 1
+    assert st.platform == "pcsx (read at jobs.acme.com instead of this address)"
     # its offers all left out by their title: read all the same, not 'blocked'
     def left_out(f, url, cfg, known, st):
         if "myworkdayjobs" in url:
@@ -428,6 +429,18 @@ def test_a_blocked_platform_address_is_read_on_the_company_s_own_career_site(mon
         return iter(())
     monkeypatch.setattr(crawler, "_crawl_source", left_out)
     assert list(crawler.crawl_source(N(), "https://acme.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), ScanState())) == []
+    # its own site gives nothing at all: the address itself is read (here refused: blocked, with Workday's reason)
+    read.clear()
+
+    def empty_own(f, url, cfg, known, st):
+        read.append(url)
+        if "myworkdayjobs" in url:
+            raise AccessError("access_restricted: HTTP 429")
+        return iter(())
+    monkeypatch.setattr(crawler, "_crawl_source", empty_own)
+    with pytest.raises(AccessError):
+        list(crawler.crawl_source(N(), "https://acme.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), ScanState()))
+    assert read == ["https://jobs.acme.com/careers", "https://acme.wd3.myworkdayjobs.com/External"]
     # a site that is not in the table: still blocked
     with pytest.raises(AccessError):
         list(crawler.crawl_source(N(), "https://other.wd3.myworkdayjobs.com/External", {"jobspy": False}, set(), ScanState()))
@@ -457,3 +470,58 @@ def test_renault_s_offers_are_read_from_its_own_site_s_service_for_france():
                      ("https://www.renaultgroup.com/api/fetch/", ["France"], 2, 100)]
     assert len(jobs) == 6 and jobs[0]["location"] == "Guyancourt, France" and jobs[0]["date"] is not None
     assert jobs[0]["employer"] == "Renault Group"
+
+
+def test_an_eightfold_site_moved_to_eightfold_s_newer_service_is_read_there_for_the_company_its_page_names():
+    """18 Dec 2026, STMicroelectronics: stmicroelectronics.eightfold.ai's old service answers 403 (reported 'Blocked'); its
+    page uses the newer 'pcsx' service and names the company 'stmicroelectronics.com' (239 offers in France)."""
+    from urllib.parse import parse_qs, urlparse
+    from jobfinder.adapters import ScanState, _pcsx_arg, crawl_eightfold
+    page = ('<html><link href="https://static.vscdn.net/eightfold.css"><div id="pcsx"></div>'
+            '<code id="pcsx-data" style="display:none;" data-nosnippet>{&#34;domain&#34;: &#34;stmicroelectronics.com&#34;, '
+            '&#34;configs&#34;: {}}</code></html>')  # (its quotes written as entities, as the real page does)
+    assert _pcsx_arg("https://stmicroelectronics.eightfold.ai/careers", page) == \
+        "https://stmicroelectronics.eightfold.ai|stmicroelectronics.com"
+    f = FakeFetcher({"/api/pcsx/position_details": {"data": {"jobDescription": "<p>Vision par ordinateur</p>"}},
+                     "/api/pcsx/search": {"data": {"count": 1, "positions": [
+                         {"id": 5, "name": "CDI - Ingénieur vision par ordinateur F/H", "locations": ["Crolles, France"],
+                          "postedTs": 1797532248, "positionUrl": "/careers/job/5"}]}},
+                     "/careers": page})
+    jobs = [j for pg in crawl_eightfold(f, "https://stmicroelectronics.eightfold.ai", CFG(), set(), ScanState()) for j in pg.jobs]
+    search = parse_qs(urlparse(next(u for u in f.calls if "/api/pcsx/search" in u)).query)
+    assert search["domain"] == ["stmicroelectronics.com"] and not any("/api/apply/v2" in u for u in f.calls)
+    assert [j["url"] for j in jobs] == ["https://stmicroelectronics.eightfold.ai/careers/job/5"]
+    assert jobs[0]["description"] == "Vision par ordinateur" and jobs[0]["date"] is not None
+
+
+def test_oracle_recruiting_cloud_offers_are_read_in_france_newest_first_with_their_descriptions():
+    """18 Dec 2026, Expleo: its iCIMS site answers 504; careers.expleo.com links its Oracle Recruiting Cloud site, whose
+    service gives 435 offers in France (its own 'France' place), newest first, the description in the details."""
+    from jobfinder.adapters import ScanState, crawl_oracle, detect_from_page, detect_from_url
+    site = "https://iacfgs.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/fr/sites/Expleo/jobs"
+    assert detect_from_url(site) == ("oracle", "https://iacfgs.fa.ocs.oraclecloud.com|Expleo|fr")
+    page = f'<html><script>var jobsUrl = "{site}";</script><a href="/fr/nous-rejoindre/">Rejoindre</a></html>'
+    assert detect_from_page(None, "https://careers.expleo.com/fr/", page) == ("oracle", "https://iacfgs.fa.ocs.oraclecloud.com|Expleo|fr")
+    recent = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    def reqs(url):
+        if url.endswith("limit=1"):
+            return {"items": [{"locationsFacet": [{"Id": 11, "Name": "Toulouse, France"}, {"Id": 7, "Name": "France"}]}]}
+        offset = int(url.rsplit("offset=", 1)[1])
+        return {"items": [{"TotalJobsCount": 201, "requisitionList": [
+            {"Id": str(1000 + i), "Title": f"Ingénieur data H/F {i}", "PostedDate": recent, "PrimaryLocation": "Toulouse, France",
+             "PrimaryLocationCountry": "FR", "secondaryLocations": [{"Name": "Paris, France"}], "WorkplaceTypeCode": "ORA_ON_SITE"}
+            for i in range(offset, min(offset + 200, 201))]}]}
+    f = FakeFetcher({"recruitingCEJobRequisitionDetails": {"items": [{"ExternalDescriptionStr": "<p>Pipelines de données</p>",
+                                                                       "ExternalQualificationsStr": "<p>Python</p>"}]},
+                     "recruitingCEJobRequisitions": reqs,
+                     "/sites/Expleo/jobs": "<html><script>siteNumber: 'CX_1001'</script></html>"})
+    cfg = {**CFG(), "site_filter_location": "France", "max_details_per_source": 3}
+    jobs = [j for pg in crawl_oracle(f, "https://iacfgs.fa.ocs.oraclecloud.com|Expleo|fr", cfg, set(), ScanState()) for j in pg.jobs]
+    lists = [u for u in f.calls if "recruitingCEJobRequisitions?" in u and "limit=200" in u]
+    assert len(jobs) == 201 and len(lists) == 2 and all("siteNumber=CX_1001" in u and "selectedLocationsFacet=7" in u for u in lists)
+    assert "sortBy=POSTING_DATES_DESC" in lists[0] and lists[1].endswith("offset=200")
+    assert jobs[0]["url"] == "https://iacfgs.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/fr/sites/Expleo/job/1000"
+    assert jobs[0]["location"] == "Toulouse, France ; Paris, France" and jobs[0]["date"] is not None
+    assert "Pipelines de données" in jobs[0]["description"] and "Python" in jobs[0]["description"]
+    assert sum(1 for u in f.calls if "Details" in u) == 3  # the job-page budget

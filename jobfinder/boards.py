@@ -202,9 +202,17 @@ def company_query(name: str, words) -> str:
     return f'company:"{name}" (' + " OR ".join(f'"{w}"' for w in words) + ")"
 
 
+def core_name(name: str) -> str:
+    """The company's own words, without 'Group', 'SA', 'France'...: 'Sii Group' -> 'Sii' (Indeed writes its employer 'SII':
+    0 offers searched as 'Sii Group', 8 as 'Sii', 18 Dec 2026). '' when nothing is left or nothing was taken out."""
+    core = " ".join(w for w in name.split() if w.lower() not in _NOT_NAME)
+    return core if core and core != name.strip() else ""
+
+
 def crawl_company_on_indeed(f, url, name, cfg, known, st, run=None):
     """A blocked company's offers on Indeed: one search with its name and every keyword of the profile, the scan's date
-    range; only the offers whose employer is that company. -> its pages; nothing when Indeed refuses (never got around)."""
+    range (a second with its own words when the first finds none of its offers: core_name); only the offers whose employer
+    is that company. -> its pages; nothing when Indeed refuses (never got around)."""
     run = run or _jobspy
     words = keywords(cfg, MAX_KEYWORDS)
     if not words or not name:
@@ -212,32 +220,47 @@ def crawl_company_on_indeed(f, url, name, cfg, known, st, run=None):
     if time.time() < _INDEED_REST["until"]:
         f.note("Indeed refused a search a few minutes ago: not asked again for this company")
         return
-    wait = INDEED_PAUSE - (time.time() - _INDEED_REST["last"])
-    if wait > 0:
-        time.sleep(wait)
-    _INDEED_REST["last"] = time.time()
-    try:
-        sc, posts = run("indeed", company_query(name, words), cfg, COMPANY_RESULTS)
-        err = getattr(sc, "error", "") or ""
-    except Exception as e:  # noqa: BLE001
-        posts, err = [], str(e)
-    if err and _blocked(err):
-        _INDEED_REST["until"] = time.time() + 30 * 60
-        f.note(f"Indeed refuses more reading for now ({err[:80]}): never got around")
-    seen, jobs, others = set(known), [], 0
-    for p in posts:
-        raw = _raw_of(p, "indeed")
-        if not same_employer(raw["employer"], name):
-            others += 1  # another company's offer that names it
-            continue
-        if raw["url"] and normalize_url(raw["url"]) not in seen:
-            seen.add(normalize_url(raw["url"]))
-            raw["provenance"] = "indeed-company"
-            jobs.append(raw)
+    seen, jobs, others, answered, before = set(known), [], 0, False, 0
+    # its full name first; nothing of it found: once more with its own words only (a short name alone, 'Open', would
+    # bring too many other companies to search with first)
+    for asked in [name] + [core_name(name)] * bool(core_name(name)):
+        if jobs or time.time() < _INDEED_REST["until"]:
+            break
+        wait = INDEED_PAUSE - (time.time() - _INDEED_REST["last"])
+        if wait > 0:
+            time.sleep(wait)
+        _INDEED_REST["last"] = time.time()
+        try:
+            sc, posts = run("indeed", company_query(asked, words), cfg, COMPANY_RESULTS)
+            err = getattr(sc, "error", "") or ""
+        except Exception as e:  # noqa: BLE001
+            posts, err = [], str(e)
+        if err and _blocked(err):
+            _INDEED_REST["until"] = time.time() + 30 * 60
+            f.note(f"Indeed refuses more reading for now ({err[:80]}): never got around")
+        answered = answered or not err
+        for p in posts:
+            raw = _raw_of(p, "indeed")
+            if not same_employer(raw["employer"], name):
+                others += 1  # another company's offer that names it
+                continue
+            if raw["url"] and normalize_url(raw["url"]) not in seen:
+                seen.add(normalize_url(raw["url"]))
+                raw["provenance"] = "indeed-company"
+                jobs.append(raw)
+            elif raw["url"]:
+                before += 1  # already found (at this scan or an earlier one)
     f.note(f"Indeed, {name}: {len(jobs)} offers of {name} for your keywords" + (f" ({others} of other companies left out)"
                                                                                  if others else ""))
     if jobs:
         yield Page(f"indeed:{name}", url, jobs, ordered=False)
+    elif answered and st is not None:
+        # Indeed answered: the company WAS searched, it simply has nothing new for the profile in the date range (16 Dec
+        # 2026: 13 Workday companies, 'Last 24 hours', reported as plainly 'blocked' as if never searched at all)
+        preset = cfg.get("date_preset") or ""
+        when = f" ({preset.lower()})" if preset.startswith("Last") else " in the date range"
+        st.indeed_checked = (f"its offers searched on Indeed instead: {before} already found, none new for your keywords"
+                             if before else f"its offers searched on Indeed instead: none for your keywords{when}")
 
 
 # --------------------------------------------------------------------------- LinkedIn signed in, in the app's browser

@@ -509,6 +509,70 @@ def no_openings(soup) -> str:
     return re.match(r"[^.!?]{0,100}", text[m.start():])[0].strip() if m else ""  # to the end of its sentence
 
 
+# An address that now shows another business: the company's domain expired and was bought (tuito.fr, 18 Dec 2026: an online
+# casino), or it is parked for sale. Read in the page's title and first headings only, words no career page uses there
+# (the retailer Casino's career site says 'Casino', never 'casino en ligne').
+_TAKEN_OVER = (
+    ("an online casino or betting site", re.compile(
+        r"casinos? (?:en ligne|online|sans (?:kyc|verification|depot)|crypto|francais en ligne)|online casinos?|crypto casinos?"
+        r"|meilleurs? casinos?|paris sportifs en ligne|sports? betting|betting sites?|machines? a sous en ligne|free spins")),
+    ("a domain name for sale or parked", re.compile(
+        r"(?:this |ce )?(?:domain|domaine|nom de domaine)(?: name)? (?:is |est )?(?:for sale|a vendre|en vente|parked|disponible a l'achat)"
+        r"|buy this domain|acheter ce (?:nom de )?domaine|domain (?:parking|parked)|parked (?:free|domain)|sedoparking|hugedomains")),
+)
+
+
+# A website out of service for everyone (Crédit Mutuel's recruitment site, 18 Dec 2026: 'Notre site rencontre un problème
+# technique. Veuillez réessayer ultérieurement.' on every page, to any browser): a passing error, read again, never 'no offer'
+# Said of the WEBSITE only: a job's own words never match ('Technicien en maintenance', 'Gestionnaire des incidents
+# techniques', 'maintenance planifiée' are offers, never outages)
+_OUT_OF_SERVICE = re.compile(
+    r"(?:rencontre|connait|subit) (?:actuellement )?(?:un|une|des) (?:probleme|incident|difficulte|panne)s? techniques?"
+    r"|(?:site|service|page|plateforme) (?:est )?(?:actuellement |momentanement )?(?:temporairement )?indisponible"
+    r"|(?:site|website|service|page|plateforme) (?:est |is )?(?:actuellement |currently )?(?:en (?:cours de )?maintenance"
+    r"|under maintenance|down for maintenance)|(?:we are|we're|nous sommes) (?:currently )?(?:en maintenance|down for maintenance)"
+    r"|(?:temporarily|currently) unavailable|reessayer (?:plus tard|ulterieurement)|(?:please )?try again later")
+
+
+def out_of_service(soup) -> str:
+    """The sentence where a short page says the website is out of service for now, or '': read in its title, headings and
+    first lines only (a job page may name 'maintenance' anywhere else)."""
+    text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    if len(text) > 3000:
+        return ""
+    heads = norm(" ".join(t.get_text(" ", strip=True) for t in [soup.title] + soup.find_all(["h1", "h2"])[:3] if t))
+    for where in (heads, norm(text[:400])):
+        m = _OUT_OF_SERVICE.search(where)
+        if m:
+            return re.match(r"[^.!?]{0,120}", where[m.start():])[0].strip()  # to the end of its sentence
+    return ""
+
+
+# A job platform's answer for a career site that does not exist, sent as a normal page (HTTP 200): Welcome Kit's
+# 'No career website for xxii-group.welcomekit.co.' (XXII, 18 Dec 2026: the company publishes on Welcome to the Jungle only)
+_NO_SITE = re.compile(r"no career (?:website|site) for [\w.-]+\.?")
+
+
+def no_site(soup) -> str:
+    text = norm(re.sub(r"\s+", " ", soup.get_text(" ", strip=True)))
+    return text if len(text) < 200 and _NO_SITE.fullmatch(text) else ""
+
+
+def taken_over(soup) -> str:
+    """What the page shows instead of a company's site ('an online casino or betting site'), or ''. A page whose title or
+    headings speak of jobs is a career page, whatever the company's trade (a betting company's 'Careers' page)."""
+    heads = [soup.title] + soup.find_all(["h1", "h2"])[:4]
+    text = norm(" ".join(t.get_text(" ", strip=True) for t in heads if t))
+    if _CAREER_WORDS.search(text):
+        return ""
+    return next((what for what, rx in _TAKEN_OVER if rx.search(text)), "")
+
+
+# (never 'offres': a casino's 'offres de bienvenue')
+_CAREER_WORDS = re.compile(r"\b(?:careers?|carrieres?|recrut\w*|emplois?|jobs?|join us|rejoign\w*|internships?|vacancies"
+                           r"|hiring|offres? d'emploi)\b")
+
+
 def _error_page(soup) -> bool:
     # the first heading that says something: an empty <h1> is no 'Error' (Zama's Welcome Kit page, 26 Nov 2026: read as dead,
     # then 'moved' to one of its own offers)
@@ -702,7 +766,11 @@ def crawl_generic(f, url, cfg, known, st):
                             f.note(f"the list announces {st.announced} offers: its next pages were opened in the browser, "
                                    f"{len(links)} job links")
             if n == 1 and not jobs and len(links) <= 2:  # an empty list (a spontaneous application link at most): the
-                st.no_openings = no_openings(soup)      # website may say so itself. Used only when no offer is found at all
+                st.no_openings = st.no_openings or no_openings(soup)  # website may say so itself (or its job platform did).
+                # Used only when no offer is found at all
+                st.taken_over = taken_over(soup)        # or the address now shows another business (its domain was sold)
+                st.out_of_service = out_of_service(soup)  # or the website is out of service for now
+                st.no_site = no_site(soup)              # or the job platform has no career site at this address
             if jobs and links:
                 jobs = _real_links(jobs, links)
                 if (len(links) >= max(5, 2 * len(jobs)) and all(j.get("provenance") == "network-json" for j in jobs)
@@ -1545,14 +1613,21 @@ _PLATFORM_HOSTS = re.compile(r"(?:^|\.)(?:myworkdayjobs\.com|myworkdaysite\.com|
 _TRANSIENT = re.compile(r"HTTP 5\d\d|HTTP 429|source_unreachable|Timeout", re.I)
 
 
-# Companies whose job platform refuses the app (Workday's challenge to Python clients) but whose own career site answers
-# it, checked on 11 Dec 2026: the blocked address is read there. Its offers are the same, on the company's own site.
+# A website's address -> where its offers are read INSTEAD, first: the company's own career site when its Workday board
+# refuses the app, or its open job platform when its own site does. Workday paces all its websites together and refuses
+# the app for hours once asked too much (16 Dec 2026: Renault's Workday read first, 146 s, then 13 other Workday websites
+# refused); these give the same offers in a few requests (Renault's own site: 290 in 11 s), so Workday's patience is kept
+# for the companies that have nothing else. The address itself is read only when that gives nothing.
 OWN_SITES = {
     "nvidia.wd5.myworkdayjobs.com": "https://jobs.nvidia.com/careers",  # Eightfold (pcsx): 19 offers in France
     "dxctechnology.wd1.myworkdayjobs.com": "https://careers.dxc.com/job-search-results/?compliment=France",  # its France filter
     "alliancewd.wd3.myworkdayjobs.com": "https://www.renaultgroup.com/carrieres-renault/nos-offres-monde/",  # Renault's service
     "kyndryl.wd5.myworkdayjobs.com":  # Avature: its search for France (2 offers in Courbevoie; none on Indeed)
         "https://kyndryl.avature.net/en_US/careersmarketplace/SearchJobs/?semanticSearch=France&listFilterMode=1",
+    "www.inetum.com": "https://careers.smartrecruiters.com/Inetum2",  # its site: HTTP 406; its board: 303 offers in France
+    # its site: Cloudflare's HTTP 403; its iCIMS site (where its offers send applicants) answered 504 on 18 Dec 2026, as
+    # every iCIMS site did then: read when iCIMS answers, else the address and Indeed as before
+    "recrute.carrefour.fr": "https://recrute1-carrefour.icims.com/jobs/search?ss=1",
 }
 _NO_DISCOVERY = ("workday", "generic")  # Workday refuses Python clients wherever its boards are (its challenge, 26 Nov 2026)
 
@@ -1581,6 +1656,18 @@ def crawl_source(f, url, cfg, known, st):
     a passing reason (HTTP 503, a timeout) while nothing else found an offer makes the website FAIL with that reason, so
     the scan's second try reads it again; 'completed, no offer' would have hidden the failure (Parrot: Talentview 503)."""
     seen = 0
+    own = None if cfg.get("_own_site") else OWN_SITES.get((urlparse(url).hostname or "").lower())
+    if own:  # read there first (see OWN_SITES); this address only if that gives nothing
+        f.note(f"this website's offers are read at {own} first (see OWN_SITES)")
+        try:
+            for pg in crawl_source(f, own, {**cfg, "_own_site": True}, known, st):
+                seen += len(pg.jobs) + pg.out + pg.seen
+                yield pg
+        except Exception as e:  # noqa: BLE001 - the address itself next
+            f.note(f"{own} could not be read ({str(e)[:100]}): this website's own address is read")
+        if seen or st.skipped or st.abroad:  # read there (its offers left out by their title or place count too)
+            st.platform = f"{st.platform or 'generic'} (read at {urlparse(own).hostname} instead of this address)"
+            return
     try:
         for pg in _crawl_source(f, url, cfg, known, st):
             seen += len(pg.jobs) + pg.out + pg.seen
@@ -1590,21 +1677,9 @@ def crawl_source(f, url, cfg, known, st):
         # the boards' search is on); where those offers send their applicants shows the company's real job platform: read
         # whole when it is an open one (Inetum: SmartRecruiters 'Inetum2', 11 Dec 2026), and remembered for the next scans.
         # Still 'blocked', with its reason, when neither has any of its offers
-        own = None if seen or isinstance(blocked, RobotsRefused) or cfg.get("_own_site") else \
-            OWN_SITES.get((urlparse(url).hostname or "").lower())
-        if own:  # the company's own career site, which answers the app (its job platform refuses it)
-            f.note(f"this website refuses automated reading ({str(blocked)[:90]}): the company's own career site is read ({own})")
-            n = 0
-            try:
-                for pg in crawl_source(f, own, {**cfg, "_own_site": True}, known, st):
-                    n += len(pg.jobs) + pg.out + pg.seen
-                    yield pg
-            except Exception as e:  # noqa: BLE001 - its offers on Indeed next
-                f.note(f"its own career site could not be read ({str(e)[:100]})")
-            if n or st.skipped or st.abroad:  # read there (its offers left out by their title or place count too)
-                st.platform = f"{st.platform or 'generic'} (its platform refused: the company's own career site)"
-                return
-        name = "" if seen or isinstance(blocked, RobotsRefused) or not cfg.get("jobspy", True) else company_name(url)
+        # (not for a company's own site read first: its address, read next, searches Indeed once if that is blocked too)
+        name = ("" if seen or isinstance(blocked, RobotsRefused) or not cfg.get("jobspy", True) or cfg.get("_own_site")
+                else company_name(url))
         if not name:
             raise
         f.note(f"this website refuses automated reading ({str(blocked)[:90]}): {name}'s offers are searched on Indeed")
@@ -1626,6 +1701,8 @@ def crawl_source(f, url, cfg, known, st):
         for pg in pages:
             n += len(pg.jobs) + pg.out
             yield pg
+        if not n and st.indeed_checked:  # still blocked, with what Indeed answered: covered, nothing new (see site_problem)
+            raise AccessError(f"{blocked} - {st.indeed_checked}") from blocked
         if not n:
             raise
         st.platform = f"indeed (site blocked: {name}'s offers read on Indeed)"
@@ -1729,6 +1806,7 @@ def _crawl_source(f, url, cfg, known, st):
         return
     st.platform = name
     found, read, places, dates, listed_out, listed_seen = 0, set(), Counter(), [], 0, 0
+    refused = None  # the company's job platform refused the app (its page is read instead): see below, 'refused'
     if name in ADAPTERS:
         f.note(f"platform: {name}")
         # a company's own page read through its platform: the platform's anti-bot challenge is not waited out, the page
@@ -1754,6 +1832,8 @@ def _crawl_source(f, url, cfg, known, st):
                 raise
             f.note(f"{name} reader failed ({str(e)[:120]}): trying the generic crawler")
             st.platform = f"{name}->generic"
+            if isinstance(e, AccessError) and not isinstance(e, RobotsRefused):
+                refused = e
             if _TRANSIENT.search(f"{type(e).__name__} {e}"):
                 st.platform_error = f"{name} reader: {str(e)[:200]}"
         finally:
@@ -1896,11 +1976,32 @@ def _crawl_source(f, url, cfg, known, st):
             yield pg
         if found:
             return
+    # 'refused': the company's job platform refused the app and its own page gave no offer of its own, none dated nor known
+    # (Banque de France, 18 Dec 2026: its page links Workday only; 3 of its links taken for offers and left out by their
+    # title made it 'completed', its offers never searched anywhere else). Blocked, with the platform's own reason, so that
+    # crawl_source searches its offers on Indeed. Only where the reading would end here with nothing, the AI browser unused
+    refused = refused if found == 0 and not (listed_out or listed_seen) else None
     if found == 0 and mode == "auto" and (st.skipped or st.abroad or listed_out):
         # the list was read: its offers were all left out by their title, place or date (a Welcome Kit page with one sales
         # offer). The AI browser would only find them again (checked on 7 websites: nothing new, 25-50 s each)
+        if refused is not None:
+            f.note(f"the page's {st.skipped + st.abroad} links left out are all it has; {name} refused the app: blocked")
+            raise refused
         f.note(f"the list's {st.skipped + st.abroad + listed_out} offers were read and left out (title, place or date): "
                "no AI browser")
+        return
+    if found == 0 and st.no_site:
+        # the job platform says this career site does not exist: a page not found (its 'possible new address' looked for)
+        st.platform_error = f"HTTP 404 - the job platform has no career site at this address ('{st.no_site[:80]}')"
+        return
+    if found == 0 and st.out_of_service and not st.taken_over:
+        # the website is down for everyone (Crédit Mutuel, 18 Dec 2026): failed with a passing error, read again at the
+        # scan's second try and at the next scan; the AI browser would meet the same page
+        st.platform_error = f"HTTP 503 - the website is out of service for now ('{st.out_of_service[:80]}')"
+        return
+    if found == 0 and st.taken_over:
+        # the company's domain now shows another business (tuito.fr, 18 Dec 2026: an online casino, 41 s of AI browser)
+        f.note(f"the address now shows {st.taken_over}, not the company's site: no AI browser")
         return
     if found == 0 and mode == "auto" and st.no_openings:
         # the page says it has none ('We have no job openings at the moment!': Animaj, Fieldbox, Whitelab Genomics on
@@ -1913,3 +2014,6 @@ def _crawl_source(f, url, cfg, known, st):
         st.platform = "ai-browser"
         from .browser import crawl_ai  # imported late: needs Playwright and the AI model
         yield from crawl_ai(f, url, cfg, known, st)
+        return
+    if refused is not None:  # nothing read and no AI browser: the platform's refusal is the website's state (see above)
+        raise refused

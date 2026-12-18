@@ -336,7 +336,11 @@ _HOST_PREFIX = {"www", "jobs", "job", "careers", "career", "carrieres", "carrier
 
 
 _RENAMED = {"akka": "akkodis",  # 'akka-cand.talent-soft.com': Akka is now Akkodis
-            "safran-ai": "Safran.AI"}  # its Lever board (written as the company writes it: kept as is)
+            "safran-ai": "Safran.AI",  # its Lever board (written as the company writes it: kept as is)
+            "inetum2": "Inetum", "quberesearchandtechnologies": "Qube RT",  # their SmartRecruiters / Greenhouse boards
+            "institutducerveau-icm": "Institut du Cerveau (ICM)",  # 'offres.institutducerveau-icm.org'
+            "cmarkea": "Crédit Mutuel Arkéa",  # 'cmarkea-recrute.talent-soft.com' (Indeed writes its full name)
+            "banque-france": "Banque de France"}  # 'recrutement.banque-france.fr' (its offers searched on Indeed by name)
 
 
 def company_from_url(url: str) -> str:
@@ -353,12 +357,15 @@ def company_from_url(url: str) -> str:
             return _RENAMED[name.lower()]
     elif any(host.endswith(d) for d in _ATS_DOMAINS) and len(parts) > 2:
         words = [w for w in parts[0].split("-") if w not in _HOST_PREFIX and w not in ("fr", "en", "global", "external", "group",
-                 "cand") and not w.isdigit()]  # 'planity-1651249729.teamtailor.com' -> 'planity'
-        # 'careers-fr-soitec' -> 'soitec', 'expleo-jobs-fr-fr' -> 'expleo', 'eleven-labs.welcomekit.co' -> 'eleven labs'
+                 "cand", "recrute") and not w.isdigit()]  # 'planity-1651249729.teamtailor.com' -> 'planity'
+        # 'careers-fr-soitec' -> 'soitec', 'expleo-jobs-fr-fr' -> 'expleo', 'eleven-labs.welcomekit.co' -> 'eleven labs',
+        # 'groupama-recrute.talent-soft.com' -> 'groupama'
         name = _RENAMED.get("-".join(words), "-".join(words)) if words else parts[0]
     else:
         rest = [x for x in parts[:-1] if x not in _HOST_PREFIX and x not in ("gouv", "co", "com", "ac", "org")] or parts[:1]
         name = rest[-1] if len(rest[-1]) > 3 or len(rest) == 1 else rest[0]
+        if name in _RENAMED:
+            return _RENAMED[name]
     name = name.replace("-", " ").replace("_", " ")
     return name.upper() if len(name) <= 3 else name.title()
 

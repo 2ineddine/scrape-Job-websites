@@ -1150,7 +1150,8 @@ def _cv_and_letter(s, j):
                 try:
                     cv = next(x for x in cvs if x.name == cvn)
                     letter = cvm.generate_letter_content(s, j, cv, run_config(CFG), KEYS)
-                    cvm.save_letter(s, j, cvn, cvm.build_tex(APPLICANT, j, letter), letter=letter)
+                    cvm.save_letter(s, j, cvn, cvm.build_tex(APPLICANT, j, letter), letter=letter,
+                                    html_source=cvm.build_html(APPLICANT, j, letter))
                     st.rerun()
                 except llm.AIError as e:
                     st.error(str(e))
@@ -1180,7 +1181,8 @@ def _cv_and_letter(s, j):
                             st.error("Keep at least two paragraphs (separated by a blank line).")
                         else:
                             new = cvm.Letter(subject=subject, salutation=salutation, paragraphs=paras)
-                            cvm.save_letter(s, j, cl.cv_name, cvm.build_tex(APPLICANT, j, new), "edited", letter=new)
+                            cvm.save_letter(s, j, cl.cv_name, cvm.build_tex(APPLICANT, j, new), "edited", letter=new,
+                                            html_source=cvm.build_html(APPLICANT, j, new))
                             st.rerun()
             with st.expander("Advanced: LaTeX source"):
                 txt = st.text_area(f"Letter v{cl.version} (LaTeX)", Path(cl.tex_path).read_text(encoding="utf-8"), height=260,

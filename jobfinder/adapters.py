@@ -750,6 +750,20 @@ def _ts_id(url) -> str:
     return m[1] if m else ""
 
 
+# Talentsoft sites whose offer pages hide their 'Je postule' button (CSS): the company's own site takes the applications,
+# under the same offer number. Groupama, 18 Dec 2026: its Talentsoft list gives all 614 offers with their dates (its own
+# site 300, by the AI browser), but applying opens on groupama-gan-recrute.com, where the app filled the form on 28 Nov
+_TS_APPLY_AT = {"groupama-recrute.talent-soft.com": "https://www.groupama-gan-recrute.com/details-offre?jobid={id}&originid=478"}
+
+
+def _ts_apply_at(raw: dict) -> dict:
+    """The offer's application address on the company's own site, when its Talentsoft page hides it (_TS_APPLY_AT)."""
+    tpl, oid = _TS_APPLY_AT.get((urlparse(raw["url"]).hostname or "").lower()), _ts_id(raw["url"])
+    if tpl and oid:
+        raw["apply_url"] = tpl.format(id=oid)
+    return raw
+
+
 def _ts_link(origin, oid, lcid) -> str:
     """ONE address per Talentsoft offer. The feed ('detailoffre.aspx?idOffre=42432&idOrigine=502…'), the list
     ('…_42432.aspx') and the list's second host ('…-cand.talent-soft.com') each write it differently; this one opens it."""
@@ -805,6 +819,7 @@ def crawl_talentsoft(f, arg, cfg, known, st):
             if oid:
                 origin = origin or _origin(raw["url"])  # the host Talentsoft writes in its own links: the same at every search
                 raw["url"] = raw["apply_url"] = _ts_link(origin, oid, lcid)
+                _ts_apply_at(raw)
             dated.setdefault(oid or normalize_url(raw["url"]), raw)  # a link without a number keeps its own address
         return len(items)
 
@@ -873,9 +888,9 @@ def _ts_list(f, cfg, list_url, dated, origin, lcid, known, st, budget):
             seen.add(oid)
             raw = dated.get(oid)
             if raw is None:
-                raw = _raw(title, _ts_link(origin, oid, lcid), location=", ".join(reversed(places))[:200],
-                           employment_type=contract, conf=0.75, provenance="talentsoft-list",
-                           **(_date(day, "talentsoft list date", 0.85, dayfirst=True) if day else {}))
+                raw = _ts_apply_at(_raw(title, _ts_link(origin, oid, lcid), location=", ".join(reversed(places))[:200],
+                                        employment_type=contract, conf=0.75, provenance="talentsoft-list",
+                                        **(_date(day, "talentsoft list date", 0.85, dayfirst=True) if day else {})))
             elif not raw["location"] and places:
                 raw["location"] = ", ".join(reversed(places))[:200]
             if raw.get("date"):

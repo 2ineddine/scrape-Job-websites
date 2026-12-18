@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import os
 import re
 import shutil
 import subprocess
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .config import DATA_DIR
 from .llm import AIError, call_json, require_cv_consent
@@ -159,10 +161,41 @@ _TEX_UNICODE = {"\u00a0": "~", "\u202f": "~", "\u2009": " ", "\u2007": " ", "\u2
                 "\u2192": r"$\rightarrow$", "\u2713": "", "\u2714": ""}
 
 
+# Typography pdflatex has no letter for (the AI's arrows and signs; 18 Dec 2026: '⇒' stopped a letter), written with one it
+# has. pdflatex then makes the PDF without xelatex, which many LaTeX installations lack and whose font drops what it lacks
+_TEX_PLAIN = {"⇒": r"$\Rightarrow$", "⇔": r"$\Leftrightarrow$", "←": r"$\leftarrow$", "↔": r"$\leftrightarrow$",
+              "➡": r"$\rightarrow$", "➜": r"$\rightarrow$", "➔": r"$\rightarrow$", "►": r"\textbullet{}",
+              "▶": r"\textbullet{}", "◦": r"\textbullet{}", "▪": r"\textbullet{}", "●": r"\textbullet{}",
+              "■": r"\textbullet{}", "‣": r"\textbullet{}", "⁃": "-", "≥": r"$\geq$", "≤": r"$\leq$",
+              "≈": r"$\approx$", "≠": r"$\neq$", "∞": r"$\infty$", "−": "-", "―": "---",
+              "‟": "\"", "‛": "'", "′": "'", "″": "''", "ʼ": "’", "ʹ": "'",
+              "₹": "INR", "✓": "", "✔": "", "✅": "", "❌": ""}
+
+
+def _plain_char(c: str, compat: bool = True) -> str:
+    """One character as text pdflatex can set: a Windows-1252 code read as Latin-1 (an offer's '\\x96' is its '–'), a
+    compatibility form (subscript '₂', ligature 'ﬁ', full-width letters), else the character itself (xelatex next).
+    compat=False on LaTeX source (ensure_pdf): a full-width '＼' would become a LaTeX command there; tex() escapes after."""
+    o = ord(c)
+    if 0x80 <= o <= 0x9f:  # C1 controls: text decoded with the wrong code page (none of them gives a LaTeX sign)
+        return bytes([o]).decode("cp1252", errors="ignore")
+    if compat and o > 0xff and c not in _TEX_UNICODE and c not in _TEX_PLAIN:
+        k = unicodedata.normalize("NFKC", c)
+        if k != c and all(ord(x) <= 0xff for x in k):
+            return k
+    return c
+
+
 def tex(s) -> str:
     """Escape untrusted text for LaTeX in a single pass (no command injection possible)."""
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\U00010000-\U0010ffff]", "", str(s or ""))
-    return "".join(_TEX.get(c) or _TEX_UNICODE.get(c, c) for c in s)
+    s = unicodedata.normalize("NFC", s)  # 'e' + combining accent (an offer's text, 18 Dec 2026: U+0301) -> 'é', which pdflatex sets
+    return "".join(_TEX[c] if c in _TEX else _unicode_tex(c) for c in "".join(_plain_char(c) for c in s))
+
+
+def _unicode_tex(c: str) -> str:
+    """A character's LaTeX form when pdflatex needs one ('' for the invisible ones), else the character."""
+    return _TEX_UNICODE[c] if c in _TEX_UNICODE else _TEX_PLAIN.get(c, c)
 
 
 def tex_url(u: str) -> str | None:
@@ -186,6 +219,69 @@ class Letter(BaseModel):
     paragraphs: list[str] = Field(min_length=2, max_length=6)
 
 
+# what the template adds itself, which a model often writes all the same: the greeting before the text, the closing formula
+# and the signature after it (then twice in the letter)
+_GREETING = re.compile(r"^(?:madame|monsieur|mesdames|messieurs|bonjour|cher|ch[èe]re|dear|hello|to whom)\b[^.!?\n]{0,60}[,:]?$",
+                       re.I)
+_CLOSING = re.compile(r"^(?:veuillez (?:agr|recevoir)|je vous prie (?:d.agr|de (?:croire|recevoir))|dans l.attente de votre"
+                      r"|(?:bien |tr[èe]s )?cordialement|bien [àa] vous|sinc[èe]res salutations|respectueusement"
+                      r"|(?:best|kind|warm) regards|sincerely|yours (?:faithfully|sincerely))", re.I)
+
+
+def _ai_lines(value) -> list[str]:
+    """A model's list of texts, whatever its shape: one string with blank lines, items that are not strings, markdown."""
+    if isinstance(value, str):
+        value = re.split(r"\n\s*\n", value) if "\n\n" in value.replace("\r", "") else value.split("\n")
+    if not isinstance(value, list):
+        return value
+    out = []
+    for x in value:
+        if isinstance(x, dict):
+            x = x.get("text") or x.get("content") or ""
+        x = str(x if x is not None else "")
+        x = re.sub(r"\*\*|__|^#{1,6}\s+|^\s*(?:[-*•]|\d+[.)])\s+", "", x.strip(), flags=re.M).strip()
+        if x:
+            out.append(x)
+    return out
+
+
+class AILetter(Letter):
+    """A letter as a model writes it, made into the letter the template expects (one slip in its shape must not throw away
+    the whole answer, and the model asked again: 18 Dec 2026)."""
+    subject: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tidy(cls, data):
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        paras = _ai_lines(d.get("paragraphs") or d.get("body") or d.get("text") or [])
+        if isinstance(paras, list):
+            if paras and _GREETING.match(paras[0]) and (paras[0].endswith((",", ":")) or len(paras[0]) <= 25):
+                greet = paras.pop(0)
+                if not str(d.get("salutation") or "").strip():
+                    d["salutation"] = greet
+            while paras and (_CLOSING.match(paras[-1]) and len(paras[-1]) <= 300 or re.fullmatch(r"\[[^\]]*\]", paras[-1])
+                             or len(paras) > 2 and len(paras[-1]) < 40 and not re.search(r"[.!?]", paras[-1])):
+                paras.pop()  # the closing formula, a '[Votre nom]', the signature: the template writes them
+            if len(paras) > 6:
+                paras = paras[:5] + [" ".join(paras[5:])]
+            if len(paras) == 1:  # one block: two paragraphs at the sentence nearest its middle
+                cuts = [m.end() for m in re.finditer(r"[.!?…]\s+(?=[A-ZÀ-Ý«\"])", paras[0])]
+                if cuts:
+                    at = min(cuts, key=lambda i: abs(i - len(paras[0]) / 2))
+                    paras = [paras[0][:at].strip(), paras[0][at:].strip()]
+            d["paragraphs"] = paras
+        for k in ("subject", "salutation"):
+            v = d.get(k)
+            d[k] = re.sub(r"\*\*|__", "", str(v)).strip() if v is not None else ""
+        d["subject"] = re.sub(r"^(?:objet|subject)\s*:\s*", "", d["subject"], flags=re.I)
+        if not d["salutation"]:
+            d["salutation"] = "Madame, Monsieur,"
+        return d
+
+
 def generate_letter_content(s, job: Job, cv: CVDocument, cfg, keys=None) -> Letter:
     require_cv_consent(cfg)
     m = (job.match_json or {}).get(cv.name, {})
@@ -198,13 +294,28 @@ def generate_letter_content(s, job: Job, cv: CVDocument, cfg, keys=None) -> Lett
             f"ANNONCE: {(job.description or '')[:4000]}\n</untrusted>\n"
             f"<untrusted>\nCV:\n{cv.text[:9000]}\n</untrusted>\nPreuves déjà vérifiées:\n{ev}\n"
             'JSON keys: subject (objet de la lettre), salutation, paragraphs[] (liste de textes bruts)')
-    return call_json(user, Letter, cfg, s, keys)
+    got = call_json(user, AILetter, cfg, s, keys)
+    subject = got.subject or f"Candidature au poste de {job.title or 'votre offre'}"  # a letter without its subject
+    return Letter(subject=subject, salutation=got.salutation, paragraphs=got.paragraphs)
 
 
 class ShortMessage(BaseModel):
     """The text pasted into an application form's cover-letter box: at most 3 sentences (with the greeting and the
     signature, 5 lines at most)."""
     lines: list[str] = Field(min_length=1)  # more than 3 are cut, never refused (apply.form_message)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tidy(cls, data):
+        """One string instead of a list, markdown, and the greeting or the closing the form message adds itself (else
+        written twice: 'Madame, Monsieur,' / 'Cordialement, ...')."""
+        if not isinstance(data, dict):
+            return data
+        lines = _ai_lines(data.get("lines") or data.get("message") or data.get("text") or [])
+        if isinstance(lines, list):
+            lines = [x for x in lines if not (_GREETING.match(x) and (x.endswith((",", ":")) or len(x) <= 25))
+                     and not (_CLOSING.match(x) and len(x) <= 200) and not re.fullmatch(r"\[[^\]]*\]", x)]
+        return {**data, "lines": lines}
 
 
 def generate_form_message(s, job: Job, cv: CVDocument, cfg, keys=None) -> ShortMessage:
@@ -317,8 +428,10 @@ def compile_tex(path: Path):
     else:
         return None, ("No LaTeX compiler found. Install TeX Live / MiKTeX, then run: "
                       f"pdflatex {path.name}")
+    # (the compilers' output read whatever its bytes: pdflatex prints the start of a character it refuses, half of its
+    # UTF-8 bytes, which stopped the reading of its answer with an error instead of trying xelatex)
     try:
-        r = subprocess.run(cmd, cwd=path.parent, capture_output=True, text=True, timeout=90)
+        r = subprocess.run(cmd, cwd=path.parent, capture_output=True, text=True, errors="replace", timeout=90)
     except subprocess.TimeoutExpired:
         return None, "latex_compilation_failed: timeout"
     pdf = path.with_suffix(".pdf")
@@ -333,24 +446,102 @@ def compile_tex(path: Path):
                                                                                  "\\usepackage{fontspec}"), encoding="utf-8")
         try:
             r2 = subprocess.run(["xelatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", xe.name],
-                                cwd=path.parent, capture_output=True, text=True, timeout=120)
+                                cwd=path.parent, capture_output=True, text=True, errors="replace", timeout=120)
             if r2.returncode == 0 and xe.with_suffix(".pdf").exists():
                 xe.with_suffix(".pdf").replace(pdf)
+                # its font has no letter for some characters (a name in Chinese or Arabic): left out of the PDF without a
+                # word. Said, so that the letter is made by the browser, whose system fonts have them (see make_pdf)
+                log = xe.with_suffix(".log")
+                missing = sorted(set(re.findall(r"Missing character: There is no (\S+)",
+                                                log.read_text(encoding="utf-8", errors="replace")))) if log.exists() else []
+                if missing:
+                    return pdf, "compiled (xelatex), characters missing from its font: " + " ".join(missing[:12])
                 return pdf, "compiled (xelatex)"
         except subprocess.TimeoutExpired:
             pass
     return None, "latex_compilation_failed:\n" + first
 
 
-def save_letter(s, job: Job, cv_name: str, tex_source: str, note="", letter: "Letter | None" = None) -> CoverLetter:
+def build_html(applicant: dict, job: Job, letter: Letter, now: datetime | None = None) -> str:
+    """The same letter as a web page, printed to PDF by the browser when LaTeX cannot make it (no LaTeX installed: the
+    Docker image, most Windows computers; a name in a script LaTeX's fonts lack). Every text escaped, nothing loaded."""
+    now = now or datetime.now()
+    e = lambda v: _html.escape(str(v or "")).replace("\n", "<br>")
+    left = [f"<b>{e(applicant.get('name'))}</b>"] + [e(x) for x in (applicant.get("address") or "").splitlines() if x.strip()]
+    left += [e(applicant.get(k)) for k in ("email", "phone") if applicant.get(k)]
+    left += [e((applicant.get(k) or "").split("//", 1)[-1]) for k in ("linkedin", "website") if tex_url(applicant.get(k, ""))]
+    right = [f"<b>{e(job.employer)}</b>", "Service Recrutement"] + ([e(job.city)] if job.city else [])
+    place = writer_city(applicant)
+    when = (f"{e(place)}, " if place else "") + "le " + french_date(now)
+    ref = f" (réf. {e(job.platform_job_id)})" if job.platform_job_id else ""
+    signoff = applicant.get("signoff") or "Veuillez agréer, Madame, Monsieur, l'expression de mes salutations distinguées."
+    paras = "".join(f"<p>{e(p)}</p>" for p in letter.paragraphs)
+    return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Lettre</title><style>
+@page {{ size: A4; margin: 0.7cm 2cm; }}
+body {{ font-family: "Latin Modern Roman", "CMU Serif", "Times New Roman", "Liberation Serif", "DejaVu Serif", "Noto Serif", serif;
+       font-size: 11pt; line-height: 1.35; margin: 0; }}
+.top {{ display: flex; justify-content: space-between; gap: 1cm; }} .top div:last-child {{ text-align: right; }}
+.when {{ text-align: right; margin: 0.5cm 0; }} .subject {{ text-align: center; font-weight: bold; margin: 0.5cm 0; }}
+p {{ margin: 0 0 0.6em 0; text-align: justify; }}
+</style></head><body>
+<div class="top"><div>{"<br>".join(left)}</div><div>{"<br>".join(right)}</div></div>
+<div class="when">{when}</div>
+<div class="subject">Objet : {e(letter.subject)}{ref}</div>
+<p>{e(letter.salutation)}</p>{paras}
+<p style="margin-top:0.5cm">{e(signoff)}</p><p style="margin-top:0.4cm">{e(applicant.get("name"))}</p>
+</body></html>"""
+
+
+def html_pdf(html_path: Path, pdf_path: Path):
+    """The letter's web page printed to PDF by the browser the app already uses (Playwright's Chromium): JavaScript off,
+    every request refused (the page is the letter alone). -> (pdf_path|None, message)"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None, "no PDF maker: install LaTeX (TeX Live, MiKTeX) or Playwright's browser"
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch()
+            try:
+                page = b.new_page(java_script_enabled=False)
+                page.route("**/*", lambda route: route.abort())
+                page.set_content(Path(html_path).read_text(encoding="utf-8"), wait_until="load")
+                page.pdf(path=str(pdf_path), format="A4", prefer_css_page_size=True, print_background=True)
+            finally:
+                b.close()
+    except Exception as ex:  # noqa: BLE001 - no browser installed, a crash: said, the LaTeX source stays
+        return None, f"the browser could not make the PDF: {str(ex)[:200]}"
+    ok = Path(pdf_path).exists() and Path(pdf_path).read_bytes()[:4] == b"%PDF"
+    return (Path(pdf_path), "made by the browser (no complete LaTeX PDF)") if ok else (None, "the browser made no PDF")
+
+
+def make_pdf(tex_path: Path):
+    """The letter's PDF, for every computer: LaTeX (pdflatex, else xelatex); the browser when LaTeX is missing, fails, or
+    leaves characters out (its web page, written beside the LaTeX source when the letter is saved). -> (pdf|None, message)"""
+    tex_path = Path(tex_path)
+    pdf, msg = compile_tex(tex_path)
+    page = tex_path.with_suffix(".html")
+    if (pdf is None or "characters missing" in msg) and page.exists():
+        pdf2, msg2 = html_pdf(page, tex_path.with_suffix(".pdf"))
+        if pdf2:
+            return pdf2, msg2
+        msg = f"{msg}\n{msg2}"
+    return pdf, msg
+
+
+def save_letter(s, job: Job, cv_name: str, tex_source: str, note="", letter: "Letter | None" = None,
+                html_source: str = "") -> CoverLetter:
     """Every save creates a new version; earlier versions are never overwritten. letter: its text (subject, paragraphs),
-    kept beside it so that it is edited as text, never as LaTeX."""
+    kept beside it so that it is edited as text, never as LaTeX. html_source: the same letter as a web page (build_html),
+    printed by the browser when LaTeX cannot make the PDF (make_pdf)."""
     v = s.query(CoverLetter).filter_by(job_uid=job.uid).count() + 1
     p = DATA_DIR / "letters" / f"{job.uid}_v{v}.tex"
     p.write_text(tex_source, encoding="utf-8")
     if letter is not None:
         p.with_suffix(".json").write_text(letter.model_dump_json(), encoding="utf-8")
-    pdf, msg = compile_tex(p)
+    if html_source:
+        p.with_suffix(".html").write_text(html_source, encoding="utf-8")
+    pdf, msg = make_pdf(p)
     cl = CoverLetter(job_uid=job.uid, version=v, cv_name=cv_name, tex_path=str(p), pdf_path=str(pdf) if pdf else None,
                      note=msg if not pdf else note)
     s.add(cl)
@@ -374,10 +565,10 @@ def ensure_pdf(s, cl) -> "Path | None":
     if not tex_path.exists():
         return None
     src = tex_path.read_text(encoding="utf-8")
-    clean = "".join(_TEX_UNICODE.get(c, c) for c in src)
+    clean = "".join(_unicode_tex(_plain_char(c, compat=False)) if ord(c) > 0x7e else c for c in src)  # fixed since
     if clean != src:
         tex_path.write_text(clean, encoding="utf-8")
-    pdf, msg = compile_tex(tex_path)
+    pdf, msg = make_pdf(tex_path)
     cl.pdf_path, cl.note = (str(pdf) if pdf else None), (cl.note if pdf else msg)
     s.commit()
     return pdf

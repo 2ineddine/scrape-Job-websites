@@ -1385,6 +1385,26 @@ def test_talentsoft_date_written_on_the_list_card():
     assert card["location"] == "Saclay, Essonne (91)"
 
 
+def test_groupama_s_talentsoft_offers_are_applied_for_on_its_own_site():
+    """Groupama (18 Dec 2026): its Talentsoft offer pages hide their 'Je postule' button (CSS); the same offer number on
+    groupama-gan-recrute.com takes the application (the app filled it there on 28 Nov). The offers keep their Talentsoft
+    page (its dates, its 614 offers); any other Talentsoft site keeps its own page to apply."""
+    from jobfinder.adapters import crawl_talentsoft, _talentsoft_arg, _ts_apply_at
+    from datetime import datetime
+    host = "https://groupama-recrute.talent-soft.com"
+    f = FakeFetcher({"offerRss.ashx": _ts_rss([(i, 0) for i in range(120, 100, -1)]).replace("https://www.x.fr", host),
+                     "page=2": "<html></html>",
+                     "liste-offres.aspx": _ts_page([130], host=host, day=datetime.utcnow().strftime("%d/%m/%Y"))})
+    jobs = [j for pg in crawl_talentsoft(f, _talentsoft_arg(f"{host}/offre-de-emploi/liste-offres.aspx"), CFG(), set(),
+                                         ScanState()) for j in pg.jobs]
+    ids = {j["url"].split("idOffre=")[1].split("&")[0]: j for j in jobs}
+    assert {"130", "115"} <= set(ids) and all(j["url"].startswith(f"{host}/Pages/Offre/detailoffre.aspx?") for j in jobs)
+    for i, j in ids.items():  # the list's card and the feed's offers alike
+        assert j["apply_url"] == f"https://www.groupama-gan-recrute.com/details-offre?jobid={i}&originid=478", j
+    other = {"url": "https://www.x.fr/Pages/Offre/detailoffre.aspx?idOffre=5&LCID=1036"}
+    assert _ts_apply_at({**other, "apply_url": other["url"]})["apply_url"] == other["url"]
+
+
 def test_abbreviated_and_research_site_places_and_more_text_cues():
     from jobfinder.classify import classify_location, location_from_text as lt
     for loc in ("St-Paul-lez-Durance Langue /", "Chusclan", "Orme des Merisiers", "Ste-Foy-lès-Lyon"):

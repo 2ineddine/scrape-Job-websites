@@ -75,9 +75,11 @@ def drafter(ask, cv_text: str):
 
 class PagePlan(BaseModel):
     page_kind: str
-    fields: list[FieldRole]
-    button: str  # the key of the button to press next ('' when none)
-    button_role: str
+    # (a free model may leave out what it has none of: Groq's gpt-oss gave no 'button' on a form, 18 Dec 2026, and its
+    # whole reading was thrown away for the next model, 80 s for one page)
+    fields: list[FieldRole] = []
+    button: str = ""  # the key of the button to press next ('' when none)
+    button_role: str = "none"
 
 
 SCHEMA = {
@@ -124,18 +126,28 @@ def signature(fields: list[dict], buttons: list[dict]) -> str:
     return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:16]
 
 
-def describe(title: str, fields: list[dict], buttons: list[dict]) -> str:
-    """The page as Claude reads it: structure only, never a value typed in a field."""
+def describe(title: str, fields: list[dict], buttons: list[dict], short: bool = False) -> str:
+    """The page as Claude reads it: structure only, never a value typed in a field. short: the fields and buttons keyed
+    'f1', 'b1'… (short_keys), for the free models."""
     lines = [f"PAGE TITLE: {title[:120]}", "FIELDS:"]
-    for f in fields[:80]:
+    for i, f in enumerate(fields[:80]):
         opts = f" options={[o[:40] for o in f.get('options', [])[:12]]}" if f.get("options") else ""
         group = f" question={f['group'][:160]!r}" if f.get("group") else ""
-        lines.append(f"- key={field_key(f)!r} type={f.get('type')} label={(f.get('label') or f.get('aria') or '')[:100]!r} "
-                     f"placeholder={f.get('placeholder', '')[:60]!r}{group}{opts}")
+        lines.append(f"- key={f'f{i + 1}' if short else field_key(f)!r} type={f.get('type')} "
+                     f"label={(f.get('label') or f.get('aria') or '')[:100]!r} placeholder={f.get('placeholder', '')[:60]!r}"
+                     f"{group}{opts}")
     lines.append("BUTTONS AND LINKS:")
-    for b in buttons[:60]:
-        lines.append(f"- key={button_key(b)!r} text={b.get('text', '')[:80]!r}")
+    for i, b in enumerate(buttons[:60]):
+        lines.append(f"- key={f'b{i + 1}' if short else button_key(b)!r} text={b.get('text', '')[:80]!r}")
     return "\n".join(lines)
+
+
+def short_keys(fields: list[dict], buttons: list[dict]) -> dict:
+    """'f1' -> the first field's key, 'b1' -> the first button's: the free models answer with these. Their whole keys
+    copied back (80 fields, about 25 tokens each) ran past their 1500-token answers, cut mid-JSON for every model, and
+    made pages too large for Groq (18 Dec 2026)."""
+    return {**{f"f{i + 1}": field_key(f) for i, f in enumerate(fields[:80])},
+            **{f"b{i + 1}": button_key(b) for i, b in enumerate(buttons[:60])}}
 
 
 def _site_file(site: str, folder=None):
@@ -264,10 +276,13 @@ def plan_page(api_key: str, site: str, url: str, title: str, fields: list[dict],
         if free is None:
             return None, "no Anthropic key"
         try:
-            plan = free(describe(title, fields, buttons) + FREE_TAIL, PagePlan, SYSTEM)
+            plan = free(describe(title, fields, buttons, short=True) + FREE_TAIL, PagePlan, SYSTEM)
         except Exception as e:  # no free model available now, a malformed answer: the page is left to the rules
             note(f"free AI: {str(e)[:120]}")
             return None, "free AI unavailable"
+        full = short_keys(fields, buttons)  # (a whole key copied back is kept as it is)
+        plan.fields = [FieldRole(key=full.get(x.key.strip(), x.key), role=x.role) for x in plan.fields]
+        plan.button = full.get(plan.button.strip(), plan.button)
         return _keep(plan, site, sig, url, fields, buttons), "free AI"
     client = anthropic.Anthropic(api_key=api_key)
     try:

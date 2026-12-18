@@ -46,6 +46,57 @@ def split_name(name: str) -> tuple[str, str]:
     return (parts[0], " ".join(parts[1:])) if parts else ("", "")
 
 
+# France's regions by department (the first 2 digits of a postal code; 3 overseas): an address's 'État' / 'State' / 'Région'
+# (Eightfold, 18 Dec 2026: STMicroelectronics' required 'État', its list holding the regions and the departments)
+_REGIONS = {"Auvergne-Rhône-Alpes": "01 03 07 15 26 38 42 43 63 69 73 74",
+            "Bourgogne-Franche-Comté": "21 25 39 58 70 71 89 90", "Bretagne": "22 29 35 56",
+            "Centre-Val de Loire": "18 28 36 37 41 45", "Corse": "20", "Grand Est": "08 10 51 52 54 55 57 67 68 88",
+            "Hauts-de-France": "02 59 60 62 80", "Île-de-France": "75 77 78 91 92 93 94 95", "Normandie": "14 27 50 61 76",
+            "Nouvelle-Aquitaine": "16 17 19 23 24 33 40 47 64 79 86 87",
+            "Occitanie": "09 11 12 30 31 32 34 46 48 65 66 81 82", "Pays de la Loire": "44 49 53 72 85",
+            "Provence-Alpes-Côte d'Azur": "04 05 06 13 83 84", "Guadeloupe": "971", "Martinique": "972", "Guyane": "973",
+            "La Réunion": "974", "Mayotte": "976"}
+_REGION_OF = {d: r for r, ds in _REGIONS.items() for d in ds.split()}
+# the departments, for a list of them only (Thales on Phenom, 18 Dec 2026: its required 'state*' lists 'Ain', 'Aisne'…)
+_DEPARTMENTS = dict(x.split(":") for x in re.split(r"\s+(?=\d)", 
+    "01:Ain 02:Aisne 03:Allier 04:Alpes-de-Haute-Provence 05:Hautes-Alpes 06:Alpes-Maritimes 07:Ardèche 08:Ardennes "
+    "09:Ariège 10:Aube 11:Aude 12:Aveyron 13:Bouches-du-Rhône 14:Calvados 15:Cantal 16:Charente 17:Charente-Maritime "
+    "18:Cher 19:Corrèze 2A:Corse-du-Sud 2B:Haute-Corse 21:Côte-d'Or 22:Côtes-d'Armor 23:Creuse 24:Dordogne 25:Doubs "
+    "26:Drôme 27:Eure 28:Eure-et-Loir 29:Finistère 30:Gard 31:Haute-Garonne 32:Gers 33:Gironde 34:Hérault "
+    "35:Ille-et-Vilaine 36:Indre 37:Indre-et-Loire 38:Isère 39:Jura 40:Landes 41:Loir-et-Cher 42:Loire 43:Haute-Loire "
+    "44:Loire-Atlantique 45:Loiret 46:Lot 47:Lot-et-Garonne 48:Lozère 49:Maine-et-Loire 50:Manche 51:Marne "
+    "52:Haute-Marne 53:Mayenne 54:Meurthe-et-Moselle 55:Meuse 56:Morbihan 57:Moselle 58:Nièvre 59:Nord 60:Oise 61:Orne "
+    "62:Pas-de-Calais 63:Puy-de-Dôme 64:Pyrénées-Atlantiques 65:Hautes-Pyrénées 66:Pyrénées-Orientales 67:Bas-Rhin "
+    "68:Haut-Rhin 69:Rhône 70:Haute-Saône 71:Saône-et-Loire 72:Sarthe 73:Savoie 74:Haute-Savoie 75:Paris "
+    "76:Seine-Maritime 77:Seine-et-Marne 78:Yvelines 79:Deux-Sèvres 80:Somme 81:Tarn 82:Tarn-et-Garonne 83:Var "
+    "84:Vaucluse 85:Vendée 86:Vienne 87:Haute-Vienne 88:Vosges 89:Yonne 90:Territoire de Belfort 91:Essonne "
+    "92:Hauts-de-Seine 93:Seine-Saint-Denis 94:Val-de-Marne 95:Val-d'Oise 971:Guadeloupe 972:Martinique 973:Guyane "
+    "974:La Réunion 976:Mayotte"))
+
+
+def _french_code(postal_code: str, country: str) -> str:
+    """'75011' -> '75', '97400' -> '974', '20090' -> '2A' (Corsica: 200-201 south, 202-206 north); '' abroad."""
+    pc = re.sub(r"\s", "", postal_code or "")
+    if not re.fullmatch(r"\d{5}", pc) or (country and not re.search(r"france", country, re.I)):
+        return ""
+    if pc.startswith("97"):
+        return pc[:3]
+    if pc.startswith("20"):
+        return "2A" if pc[2] in "01" else "2B"
+    return pc[:2]
+
+
+def region_of(postal_code: str, country: str = "France") -> str:
+    """'75011' -> 'Île-de-France': the region of a French postal code ('' abroad or unknown)."""
+    code = _french_code(postal_code, country)
+    return _REGION_OF.get("20" if code in ("2A", "2B") else code, "")
+
+
+def department_of(postal_code: str, country: str = "France") -> str:
+    """'75011' -> 'Paris', '92100' -> 'Hauts-de-Seine': the department of a French postal code ('' abroad or unknown)."""
+    return _DEPARTMENTS.get(_french_code(postal_code, country), "")
+
+
 def form_values(ap: dict) -> dict:
     """The applicant's settings -> the value of every kind of form field ('' when not given)."""
     first, last = ap.get("first_name") or "", ap.get("last_name") or ""
@@ -60,6 +111,9 @@ def form_values(ap: dict) -> dict:
         "email": ap.get("email", ""), "phone": ap.get("phone", ""),
         "address": street, "postal_code": ap.get("postal_code") or (m[1] if m else ""),
         "city": ap.get("city") or (m[2].strip() if m else ""), "country": ap.get("country", ""),
+        "region": region_of(ap.get("postal_code") or (m[1] if m else ""), ap.get("country") or "France"),
+        # (no field of its own: a 'region' list holding the departments only takes it)
+        "department": department_of(ap.get("postal_code") or (m[1] if m else ""), ap.get("country") or "France"),
         "linkedin": ap.get("linkedin", ""), "website": ap.get("website", ""),
         "civility": ap.get("civility", ""), "nationality": ap.get("nationality", ""),
         "degree": ap.get("degree", ""), "school": ap.get("school", ""), "grad_year": str(ap.get("grad_year") or ""),
@@ -133,9 +187,16 @@ _RULES = [
                      # 'Are you able to start your internship in January?' (Mirakl, 27 Nov 2026): yes when available now
                      r"(?:able|available|ready) to (?:start|begin|commence)"),
     ("english", r"anglais|english"),
-    # 'What is your French level?', 'Do you speak fluent French?' (never a French citizen, a French bank, a French company)
-    ("french", r"(?:\bfrench\b|\bfrancais\b|langue francaise)(?!\s*(?:citizen|national|nationality|passport|bank|company|"
-               r"entity|law|social|tax))"),
+    # an address's region, asked alone: 'État', 'State*', 'State/Province', 'Région' (never 'Région souhaitée', 'État civil',
+    # 'State your motivation': only these words, and a list's 'Sélectionner')
+    ("region", r"^(?:etat|state|province|region)(?:\s*(?:/|or|ou)\s*(?:province|region|state|etat|departement))?[\s*:]*"
+               r"(?:(?:selectionn|select|choisi|choos|pick)\w*[\s.]*)?$"),
+    # 'What is your French level?', 'Do you speak fluent French?' (never a French citizen, a French bank, a French company,
+    # nor the French state: 18 Dec 2026, STMicroelectronics' 'vérification … auprès du gouvernement français ?' read as a
+    # language question)
+    ("french", r"(?<!gouvernement )(?<!etat )(?<!territoire )(?<!administration )(?<!autorites )"
+               r"(?:\bfrench\b|\bfrancais\b|langue francaise)(?!\s*(?:citizen|national|nationality|passport|bank|company|"
+               r"entity|law|social|tax|govern|state\b|authorit|administration|territor))"),
     ("eu_national", r"national of (?:a|an|one of the) (?:member state|eu\b|european)|\beu(?:ropean union)? (?:citizen|national)|"
                     r"citoyen(?:ne)? (?:de l.union europeenne|europeen)|ressortissant|\beea\b|espace economique europeen"),
     # 'Combien d'années d'expérience professionnelle as-tu dans un poste similaire ?' (Theodo): in general only
@@ -152,7 +213,10 @@ _RULES = [
                r"sur site|\d (?:days?|jours?) (?:a|per|par) (?:week|semaine)|office.based|in.office|"
                # 'Are you open to working in-person in one of our offices 25% of the time?' (Anthropic, 27 Nov 2026)
                r"\bin.person\b|(?:in|from|at) one of our offices"),
-    ("current_company", r"current (?:company|employer|organi[sz]ation)|(?:entreprise|societe|employeur) actuel"),
+    # (Alan on Ashby, 18 Dec 2026: 'Current or last company')
+    ("current_company", r"current (?:or (?:last|latest|most recent|previous) )?(?:company|employer|organi[sz]ation)|"
+                        r"most recent (?:company|employer)|(?:entreprise|societe|employeur) actuel|"
+                        r"derni(?:er|ere) (?:employeur|entreprise)"),
     # 'Quel type de contrat recherchez-vous ?' (Parrot, 27 Nov 2026): a permanent job when the user looks for one
     ("contract_type", r"type de contrat|types? of contract|contract type|kind of contract|contrat (?:recherche|souhaite|vise)"),
     ("applied_before", r"(?:have|did) you (?:ever |previously |already )?(?:applied|interviewed)|same position within|"
@@ -174,6 +238,18 @@ _RULES = [
     ("city", r"where are you (?:currently )?(?:based|located)|(?:which|what|in which|in what) cit(?:y|ies)|"
              r"(?:quelle|dans quelle)s? villes?"),
     ("phone_type", r"(?:phone|telephone) (?:device )?type|type de (?:telephone|numero)|device type"),
+    # a visa asked with options that speak of relocating (Qonto on Ashby, 18 Dec 2026: 'Do you need a visa sponsorship to work
+    # in one of our locations?' - 'Yes - I need a visa and I would like to relocate' / 'No - I already have a visa or a
+    # European nationality'): the visa question, never a relocation
+    # whether the user may work WITHOUT a sponsorship is the right to work, 'Yes' (Akeneo on Teamtailor, 18 Dec 2026: 'Are you
+    # currently authorized to work in this job location without requiring visa sponsorship now or at any point in the
+    # future?' read as the sponsorship question and answered 'No': the website then locked its form, a screening failed)
+    ("work_authorization", r"(?:authori[sz]ed|eligible|able|allowed|permitted|entitled|right|legally) (?:\w+ ){0,3}to work\b"
+                           r"[^?]{0,90}\bwithout (?:\w+ ){0,4}(?:sponsor|visa)|(?:can|could|may) you (?:legally )?work\b[^?]{0,90}"
+                           r"\bwithout (?:\w+ ){0,4}(?:sponsor|visa)|autorise.{0,25}travailler[^?]{0,90}\bsans (?:\w+ ){0,4}"
+                           r"(?:visa|parrainage|sponsor)"),
+    ("sponsorship", r"(?:need|require)s? (?:a |an |any )?(?:work )?(?:visa|sponsorship)|visa sponsorship|sponsorship (?:to|for) "
+                    r"work|besoin d.(?:un )?(?:visa|parrainage)"),
     ("relocation", r"relocat|demenag|based in|currently (?:located|living|residing) in|located in|base(?:e)? a |vivez.vous (?:a|en)|"
                    r"habitez.vous (?:a|en)|resid(?:e|ez) (?:a|en)"),
     ("current_position", r"current (?:position|job title|job|role|title|occupation)|poste actuel|fonction actuelle|^\W*headline\b|"
@@ -205,7 +281,9 @@ _RULES = [
     ("first_name", r"first.?name|given.?name|fore.?name|\bprenom|\bfname\b"),
     ("last_name", r"last.?name|family.?name|sur.?name|nom de famille|\blname\b|^nom\b(?! complet)|\bnom\s*\*?$"),
     ("full_name", r"full.?name|nom complet|nom et prenom|prenom et nom|^name\b|^your name|votre nom"),
-    ("phone", r"phone|telephone|\bmobile\b|portable|\btel\b|cellulaire"),
+    # (never 'tel que' / 'tel qu'il': 'such as', ICM's 'conservation de ma candidature … tel que cela est présenté', 18 Dec 2026)
+    # never 'spell out your name phonetically' (Akeneo on Teamtailor, 18 Dec 2026: the phone number typed there)
+    ("phone", r"phone(?!ti)|telephone|\bmobile\b|portable|\btel\b(?! qu)|cellulaire"),
     ("postal_code", r"\bpostal\b|code postal|post ?code|\bzip\b|\bcp\b"),  # never 'adresse postale' (an address)
     ("city", r"\bcity\b|\bville\b|\btown\b|localite|commune|\blocation\b|localisation|lieu de residence|"
              r"where are you (?:based|located)|ou (?:etes|habitez).vous"),
@@ -426,12 +504,20 @@ def pick_option(options: list[str], kind: str, value: str) -> int | None:
     exact = next((i for i, o in enumerate(opts) if o == want), None)
     if exact is not None:
         return exact
+    if kind == "region":  # 'Ile de France', 'ILE-DE-FRANCE', 'Ardeche': the same letters; else the one list entry ending so
+        key, letters = re.sub(r"[^a-z]", "", want), [re.sub(r"[^a-z]", "", o) for o in opts]  # ('Ville de Paris')
+        same = next((i for i, o in enumerate(letters) if i and o == key), None)
+        ends = [i for i, o in enumerate(letters) if i and o.endswith(key)]
+        return same if same is not None else (ends[0] if len(ends) == 1 else None)
     if kind == "how_heard":  # 'Site carrière de l'entreprise' / 'Company website' / 'Careers page' / 'Le site Theodo'
+        # (Artefact on Greenhouse, 18 Dec 2026: "Artefact's Website", 'LinkedIn', …, 'Others')
         rx = re.compile(r"site.{0,20}(?:carriere|entreprise|societe)|career|company (?:website|site)|our website|site web|"
-                        r"site internet|^(?:le |notre |our |the )?(?:site|website)\b(?! d.emploi)")
-        site = next((i for i, o in enumerate(opts) if rx.search(o) and not re.search(r"emploi|job ?board", o)), None)
+                        r"site internet|^(?:le |notre |our |the )?(?:site|website)\b(?! d.emploi)|"
+                        r"^[^,]{1,30}(?:'s|s'|') (?:website|web site|site)\b|^[a-z0-9&.-]+ (?:website|web site)$")
+        site = next((i for i, o in enumerate(opts) if rx.search(o) and not re.search(r"emploi|job ?board|linkedin|indeed|"
+                                                                                       r"glassdoor|jungle|teaser", o)), None)
         # no 'company website' in its list (WeScale, 27 Nov 2026: required, left empty): its 'Autre' / 'Other', the truth
-        return site if site is not None else next((i for i, o in enumerate(opts) if i and re.match(r"(?:autres?|other)\b", o)),
+        return site if site is not None else next((i for i, o in enumerate(opts) if i and re.match(r"(?:autres?|others?)\b", o)),
                                                   None)
     hits = [i for i, o in enumerate(opts) if o and (want in o or (len(o) > 3 and o in want))]
     if len(hits) == 1:
@@ -477,7 +563,9 @@ _COLLECT = r"""() => {
     const type = (el.getAttribute('type') || el.tagName).toLowerCase();
     if (['hidden','submit','button','image','reset','file','search'].includes(type)) continue;
     if (!shown(el) && type !== 'radio' && type !== 'checkbox') continue;
-    if (el.disabled || el.readOnly) continue;
+    // 'readonly' does nothing on a radio or a box (HTML): they stay clickable (Eightfold, 18 Dec 2026: every radio of
+    // STMicroelectronics' form is marked readonly, its questions and its background-check consent were never read)
+    if (el.disabled || (el.readOnly && type !== 'radio' && type !== 'checkbox')) continue;
     let label = '';
     if (el.id) { const l = labelFor(el); if (l) label = textOf(l); }
     if (!label && el.closest('label')) label = textOf(el.closest('label'));
@@ -516,8 +604,11 @@ _COLLECT = r"""() => {
         group = textOf(blk);
       } else if (fs) {  // its legend, or the question it names (Workable: a radiogroup 'aria-labelledby' its question; its own
                  // text is only 'YES NO')
-        const lb = fs.getAttribute('aria-labelledby'), root = fs.getRootNode();
-        const named = lb ? lb.split(/\s+/).map(i => textOf((root.getElementById ? root : document).getElementById(i))).join(' ').trim() : '';
+        const lb = fs.getAttribute('aria-labelledby'), root = fs.getRootNode(), doc = root.getElementById ? root : document;
+        let named = lb ? lb.split(/\s+/).map(i => textOf(doc.getElementById(i))).join(' ').trim() : '';
+        // a label naming the group by its id (Eightfold, 18 Dec 2026: its 'aria-labelledby' names an element that does not
+        // exist; read 'Oui, je consens Non', STMicroelectronics' background-check consent was never recognised)
+        if (!named && fs.id) named = textOf(doc.querySelector(`label[for="${CSS.escape(fs.id)}"]`));
         group = textOf(fs.querySelector('legend')) || (named ? named + ' ' + textOf(fs).slice(0, 120) : '') ||
                 fs.getAttribute('aria-label') || textOf(fs).slice(0, 240);
       }
@@ -570,8 +661,10 @@ _COLLECT = r"""() => {
     const id = 'jb' + (m++);
     el.setAttribute('data-jb', id);
     const form = el.form || null, submits = !!form && (el.type === 'submit' || el.type === 'image');
-    let href = '', up = false;
+    let href = '', up = false, frag = false;
     if (el.tagName === 'A') { try { const u = new URL(el.href, location.href);
+      // a link to a place of this very page ('#open_form'): it shows or scrolls, it never loads nor sends anything
+      frag = u.host === location.host && u.pathname === location.pathname && u.search === location.search && u.hash.length > 1;
       // a link to a parent of this page (Michelin's menu 'Apply' -> the job list above the offer): back, never forward
       const lp = u.pathname.replace(/\/+$/, ''), here = location.pathname.replace(/\/+$/, '');
       up = u.host === location.host && lp.length > 1 && here.startsWith(lp + '/');
@@ -583,7 +676,7 @@ _COLLECT = r"""() => {
                   nav: !!el.closest('nav, header, [role=navigation], [role=menubar], [role=menu]'),
                   hint: ['data-action', 'data-automation-id', 'data-testid', 'data-ph-at-id', 'data-qa', 'id']
                         .map(k => el.getAttribute(k) || '').join(' ').slice(0, 160),
-                  href: href.slice(0, 160), submits, formFields: submits ? formFields(form) : 0,
+                  href: href.slice(0, 160), frag, submits, formFields: submits ? formFields(form) : 0,
                   // ASP.NET (Talentsoft): ONE form holds the whole page (header sign-in, search, the offer's 'Je postule')
                   wholePage: submits && !!form.querySelector('input[name="__VIEWSTATE"]'),
                   up,
@@ -639,7 +732,24 @@ _NOT_APPLY = re.compile(r"linkedin|indeed|google|facebook|apple|xing|viadeo|\bse
                         r"sign ?out|cookie|\bretour\b|\bback to\b|return to|en (?:un|1) clic|one[- ]click|1[- ]click|quick apply|candidature express|"
                         # a members' area is no application (GdR IASIS, 27 Nov 2026: 'Accès à l'intranet GdR IASIS' pressed)
                         r"intranet|extranet|espace (?:membres?|adh[ée]rents?|priv[ée]|agents?)|members?(?:'s)? (?:area|only|portal)|"
-                        r"webmail|\bwp-admin\b", re.I)
+                        r"webmail|\bwp-admin\b|"
+                        # the website's home or list, away from the offer (Fabriq on Homerun, 18 Dec 2026: the closed offer's
+                        # 'Go to career site' pressed, then another offer filled)
+                        # (only the whole button: 'Postuler sur le site carrière' / 'Apply on our career site' do apply)
+                        r"^\W*(?:go to |visit |voir |visiter |aller sur |acc[ée]der au )?(?:the |our |le |notre )?"
+                        r"(?:career (?:site|page)s?|site carri[eè]res?|careers?)\W*$|"
+                        r"^\W*(?:voir |see |view |browse |d[ée]couvrir )?(?:toutes |all |other |autres |more )(?:les |nos |our |"
+                        r"the )?(?:offres|jobs|postes|openings|positions|opportunit\w*|job (?:listings|offers))\b|job listings",
+                        re.I)
+# a link to ANOTHER offer of the website ('Head of Professional Services Temps plein'): a job's title, no word of applying
+_JOB_TITLE_LINK = re.compile(r"\b(?:temps (?:plein|partiel)|full[- ]time|part[- ]time|cdi|cdd|stage|internship|alternance|"
+                             r"apprentissage|freelance|[hf]\s*/\s*[hfx]|m\s*/\s*[fw])\b", re.I)
+
+
+def _other_offer(b: dict) -> bool:
+    t = b.get("text") or ""
+    return b.get("tag") == "a" and not re.search(r"postul|candidat|apply|bewerb|int[ée]ress", t, re.I) and \
+        bool(_JOB_TITLE_LINK.search(t))
 
 
 def _sends_form(b: dict) -> bool:
@@ -650,6 +760,17 @@ def _sends_form(b: dict) -> bool:
         b.get("wholePage") and (_APPLY.match(t) or (len(t.split()) <= 9 and _APPLY_PHRASE.search(t))))))))
 
 
+# 'Send an application' as a LINK to a place of this page (U-Space in English, 18 Dec 2026: <a href="#open_form">, its form
+# hidden until then): it opens the form; the same words on a button, or on a link to another address, may send - never
+_OPEN_FORM_LINK = re.compile(r"^\s*(?:send (?:an |your |my )?(?:application|cv|resume)|envoyer (?:une |ma |votre )?"
+                             r"(?:candidature|cv))\s*[→›»>]?\s*$", re.I)
+
+
+def _opens_form_link(b: dict) -> bool:
+    return b.get("tag") == "a" and bool(b.get("frag")) and not b.get("href") and not b.get("submits") and \
+        bool(_OPEN_FORM_LINK.match(b.get("text") or ""))
+
+
 def apply_rank(b: dict) -> int | None:
     """How surely a button opens the offer's application: 0 (Workday's 'Apply Manually') to 4 ('I'm interested'). None
     when it is not one, or when it would SEND a form: a submit button whose form has fields or a file field."""
@@ -657,6 +778,8 @@ def apply_rank(b: dict) -> int | None:
     href = b.get("href") or ""
     sends = b.get("submits") and (b.get("formFile") or (b.get("formFields", 0) >= 2 and not (
         b.get("wholePage") and (_APPLY.match(t) or (len(t.split()) <= 9 and _APPLY_PHRASE.search(t))))))
+    if _opens_form_link(b):
+        return 1
     if _NOT_APPLY.search(t) or sends or href.startswith("mailto:") or _DOC.search(href) or b.get("up"):
         return None  # an email address to write to (see by_email) or a document to read: no page to open
     if _APPLY_MANUAL.match(t):
@@ -762,6 +885,8 @@ def apply_candidates(scans, tried=()) -> list[tuple]:
                 continue
             if form_here and r > 0 and b["tag"] != "a":
                 continue  # its 'Postuler' button may be the one that sends it: only a link may still be followed
+            if shown and _opens_form_link(b):
+                continue  # a form already shown: 'Send an application' is never pressed then
             if b.get("wholePage") and b.get("submits") and (details or form_here):
                 continue  # a page-wide form asking the user's details: its 'Postuler' may send them
             out.append((r, fr, b))
@@ -816,7 +941,8 @@ _GONE = re.compile(r"\b404\b|page (?:not found|introuvable|non trouv[ée]e)|n'ex
 # said in the page's text, not its title (SuccessFactors, Greiner on 26 Nov 2026: 'You can't view this job because it's not
 # available at this time'): only on a page that holds little, and only these plain sentences
 _GONE_BODY = re.compile(r"(?:can.?t|cannot|unable to) view this (?:job|offer|position|posting)|(?:this|the) (?:job|offer|position|"
-                        r"posting|vacancy) is (?:not|no longer) available|cette (?:offre|annonce) n.est (?:pas|plus) disponible|"
+                        r"posting|vacancy)(?: (?:post|posting|ad|offer|listing))? is (?:not|no longer) (?:available|online|"
+                        r"active|open)|cette (?:offre|annonce) n.est (?:pas|plus) (?:disponible|en ligne)|"
                         r"(?:this|the) (?:job|offer|position|posting) (?:has|have) (?:expired|been closed)", re.I)
 _HOME_PATH = re.compile(r"^/(?:(?:fr|en|de|fr-fr|en-us|en-gb)/?)?(?:accueil|home|index|default|welcome)?"
                         r"(?:\.(?:aspx|html?|php|jsp))?/?$", re.I)
@@ -1048,7 +1174,7 @@ def _fill_remembered(frame, f: dict, fields: list, store: dict) -> bool:
     if f["type"] in ("radio", "checkbox"):
         if f["checked"] or _fold(f.get("label") or "") not in folded:
             return False
-        el.check(force=True, timeout=3000)
+        _tick(el)
         return True
     if f["tag"] == "select":
         if f["chosenIndex"] > 0 and not _PLACEHOLDER.search(_fold(f["chosen"])):
@@ -1253,6 +1379,34 @@ def _draft_open_questions(page, scans, job, note) -> list[str]:
     return done
 
 
+# a list of legal situations (Vestiaire Collective on Lever, 18 Dec 2026: 'Which of the following best describes your current
+# situation?' - 'EU Citizen' / 'Permanent Resident/Work Permit Holder' / 'Require Sponsorship'): for an EU national (the
+# settings' nationality) the citizen's option, a French citizen's first when the list has one. Only on a list that also offers
+# a permit, a visa or a sponsorship (a list of legal situations, nothing else); never 'Non-EU citizen'.
+_EU_CITIZEN_OPT = re.compile(r"\beu(?:ropean union)? (?:citizen|national)|\beuropean (?:union )?(?:citizen|national)|"
+                             r"citoyen(?:ne)? (?:de l.union europeenne|europeen)|ressortissant(?:e)? (?:de l.|d.un (?:pays|etat) "
+                             r"(?:membre )?de l.)?(?:ue|union europeenne)|nationalite (?:europeenne|de l.ue)|\beu nationality|"
+                             r"european nationality")
+_FR_CITIZEN_OPT = re.compile(r"\bfrench (?:citizen|national)|citoyen(?:ne)? francais|nationalite francaise")
+_STATUS_OTHER_OPT = re.compile(r"permit|visa|sponsor|resident|titre de sejour|authori[sz]|autorisation|non.?eu\b|hors (?:ue|union)")
+_NOT_CITIZEN_OPT = re.compile(r"\bnon.?(?:eu|european|ue)\b|\bnot (?:an? )?(?:eu|european)|hors (?:ue|union)|\bsans\b|\bwithout\b")
+
+
+def _citizen_option(options: list[str], values: dict) -> int | None:
+    """The option of a legal-situation list that says the user's citizenship, or None."""
+    if values.get("eu_national") != "yes":
+        return None
+    opts = [_fold(o) for o in options]
+    if not any(_STATUS_OTHER_OPT.search(o) for o in opts):
+        return None
+    french = re.match(r"franc|french", _fold(values.get("nationality") or ""))
+    for rx in ((_FR_CITIZEN_OPT, _EU_CITIZEN_OPT) if french else (_EU_CITIZEN_OPT,)):
+        hit = next((i for i, o in enumerate(opts) if rx.search(o) and not _NOT_CITIZEN_OPT.search(o)), None)
+        if hit is not None:
+            return hit
+    return None
+
+
 def _group_choice(f, fields, kind, value) -> bool:
     """A radio or a box of a group (same name) is the one to tick: the group's options read together (a level list read
     one radio at a time ticked each level up to the user's, the last one staying ticked)."""
@@ -1272,6 +1426,26 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
             continue  # only the account steps fill a password
         role = (plan_roles or {}).get(claude_forms.field_key(f))
         kind = role if role is not None else field_kind(f)  # Claude read the whole page: its answer comes first
+        if kind is None and (f["tag"] == "select" or f["type"] == "radio") and values.get("eu_national") == "yes":
+            group = [g for g in fields if g["type"] == "radio" and f.get("name") and g.get("name") == f.get("name")] or [f]
+            i = _citizen_option(f.get("options") or [] if f["tag"] == "select" else [g.get("label") or "" for g in group], values)
+            if i is not None:  # a list of legal situations: the user's citizenship (_citizen_option)
+                el = frame.locator(f'[data-jf="{f["id"]}"]')
+                try:
+                    if f["tag"] == "select":
+                        if i != f["chosenIndex"] and (f["chosenIndex"] <= 0 or _PLACEHOLDER.search(_fold(f["chosen"]))):
+                            el.select_option(index=i, timeout=3000)
+                            try:
+                                el.evaluate(_REDRAW_LIST)
+                            except Exception:
+                                pass
+                            done.append("eu_national")
+                    elif group[i] is f and not f["checked"]:
+                        _tick(el)
+                        done.append("eu_national")
+                except Exception:
+                    pass
+                continue
         if kind is None and store:  # a question no rule knows, answered by the user on another website: their answer
             try:
                 if _fill_remembered(frame, f, fields, store):
@@ -1336,7 +1510,7 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
         try:
             if f["type"] == "radio":  # yes / no questions and civility: the radio whose label says the answer
                 if kind in _RADIO_KINDS and not f["checked"] and _group_choice(f, fields, kind, value):
-                    el.check(force=True, timeout=3000)
+                    _tick(el)  # (Greenly on Welcome Kit, 18 Dec 2026: its styled radios 'outside of the viewport' for a click)
                     done.append(kind)
                 continue
             if f["type"] == "checkbox":
@@ -1347,11 +1521,13 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
                 # 'Right away' / 'In less than 3 months'…; an English level list): the box saying the user's answer. Never
                 # the legal status (right to work, nationality): a box 'permit to work (titre de séjour)' is not a citizen's
                 if kind in _BOX_KINDS and not f["checked"] and _group_choice(f, fields, kind, value):
-                    el.check(force=True, timeout=3000)
+                    _tick(el)
                     done.append(kind)
                 continue
             if f["tag"] == "select":
                 i = pick_option(f["options"], kind, value)
+                if i is None and kind == "region":  # a list of the departments (Thales)
+                    i = pick_option(f["options"], kind, values.get("department", ""))
                 if i is not None and i != f["chosenIndex"] and (f["chosenIndex"] <= 0 or _PLACEHOLDER.search(_fold(f["chosen"]))):
                     el.select_option(index=i, timeout=3000)
                     try:  # a styled list over it (bootstrap-select: SNCF, select2, chosen) shows the choice too
@@ -1366,7 +1542,8 @@ def fill_frame(frame, values: dict, letter: str, scan=None, plan_roles=None) -> 
                 english = re.search(r"\b(?:you|are|will|do|the|your)\b", _text(f) + " " + (f.get("group") or ""), re.I)
                 value = {"yes": "Yes" if english else "Oui", "no": "No" if english else "Non"}[value]
             if f.get("role") == "combobox":  # Greenhouse, react-select: its list's option, never typed text alone
-                if _combo(frame, el, lambda texts: _combo_pick(texts, kind, value),
+                if _combo(frame, el, lambda texts: _combo_pick(texts, kind, value) or (
+                        _combo_pick(texts, kind, values.get("department", "")) if kind == "region" else None),
                           typed=value if kind in ("country", "city", "nationality", "school") else ""):
                     done.append(kind)
                 continue
@@ -1608,6 +1785,58 @@ def own_account_site(url: str) -> bool:
     return bool(_OWN_ACCOUNT.search(site_of(url)))
 
 
+# an offer applied for on a job board, where the user has their own account (DATAIA, 18 Dec 2026: 'Postuler via LinkedIn'
+# to linkedin.com/jobs/view/…): never pressed by the app (a 'LinkedIn' button is often a sign-in), named to the user
+_BOARD_NAME = {"linkedin.com": "LinkedIn", "indeed.com": "Indeed", "indeed.fr": "Indeed", "welcometothejungle.com":
+               "Welcome to the Jungle", "hellowork.com": "Hellowork", "apec.fr": "Apec", "francetravail.fr": "France Travail",
+               "jobteaser.com": "JobTeaser", "glassdoor.com": "Glassdoor", "glassdoor.fr": "Glassdoor", "monster.fr": "Monster"}
+# each link, its words, and the words of the small menu or line holding it (France Travail, 18 Dec 2026: 'Postuler à l'offre'
+# opens 'Choisissez le partenaire : APEC', its link to the offer on apec.fr)
+_BOARD_LINKS = """() => [...document.querySelectorAll('a[href]')].filter(a => a.getClientRects().length).map(a => {
+  const t = (a.innerText || a.getAttribute('aria-label') || a.title || '').replace(/\\s+/g, ' ').trim();
+  let box = a.parentElement, around = '';
+  for (let k = 0; k < 4 && box; k++, box = box.parentElement) {
+    const w = (box.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (w.length > 400) break;
+    around = w;
+  }
+  return [a.href, t, around]; }).filter(([h, t]) => /^https?:/.test(h) && t && t.length < 80)"""
+_PARTNER = re.compile(r"choisissez (?:le|un) partenaire|postuler (?:sur|via|chez) (?:le site )?(?:du |de notre |d.un )?partenaire|"
+                      r"apply (?:on|via) (?:our |the )?partner", re.I)
+
+
+def apply_elsewhere(page) -> tuple[str, str] | None:
+    """The job board this offer page sends its applicants to, by a link saying 'apply' (or the board's name in an apply
+    menu) -> (board name, offer link)."""
+    here = site_of(page.url)
+    for fr in page.frames[:6]:
+        try:
+            links = fr.evaluate(_BOARD_LINKS)
+        except Exception:
+            continue
+        for href, text, around in links:
+            host = site_of(href)
+            if ".".join(host.split(".")[-2:]) == ".".join(here.split(".")[-2:]):
+                continue  # this website's own link (France Travail's 'Postuler à l'offre' on France Travail): not elsewhere
+            name = next((n for d, n in _BOARD_NAME.items() if host == d or host.endswith("." + d)), "")
+            path = urlparse(href).path.lower()
+            if not re.search(r"job|emploi|offre|viewjob", path) or \
+                    re.search(r"oauth|login|signin|sign-in|connexion|share|partag", href, re.I):
+                continue
+            short = re.sub(r"\W", "", text.lower())
+            named = bool(name) and len(short) >= 3 and short in re.sub(r"\W", "", name.lower())  # 'APEC' for Apec
+            if name and (_APPLY_WORD.search(text) or (named and (_PARTNER.search(around) or _APPLY_WORD.search(around)))):
+                return name, href
+            if not name and host != here and _PARTNER.search(around) and len(text) <= 40 and not _APPLY_WORD.search(text):
+                return text, href  # the partner a public service sends its applicants to ('Choisissez le partenaire : X')
+    return None
+
+
+def _elsewhere_msg(board) -> str:
+    return (f"This offer is applied for on {board[0]}: open its page there with your own account ({board[1][:120]}); "
+            f"the app never signs in on {board[0]}.")
+
+
 def new_password(n: int = 16) -> str:
     """A strong password for one website: at least 2 lower-case and 2 upper-case letters, 2 digits and 2 of the symbols
     most websites accept (Sorbonne Université's rule, 20 Nov 2026: 12 characters, 2 digits, 2 non-alphanumeric)."""
@@ -1742,7 +1971,10 @@ _USERNAME = re.compile(r"user.?name|identifiant|nom d.utilisateur|\blogin\b", re
 _TERMS = re.compile(r"(?:accepte|agree|accept|lu et|read and|consent).{0,90}(?:conditions|terms|cgu|politique|privacy|"
                     r"mentions|confidentialit|policy|donn[ée]es (?:personnelles|[àa] caract[eè]re personnel)|personal "
                     r"(?:data|information)|traitement)|conditions g[ée]n[ée]rales|terms (?:of use|and conditions|of service)|"
-                    r"privacy policy|politique de confidentialit", re.I)
+                    r"privacy policy|politique de confidentialit|"
+                    # Welcome Kit (Station F, 18 Dec 2026): 'J'accepte que mes données soient traitées par Craft AI pour le
+                    # compte du recruteur dans le cadre de ma candidature', not marked required
+                    r"(?:accepte|agree|consent)s?\b.{0,30}(?:donn[ée]es|data)\b.{0,30}(?:trait[ée]es|process(?:ed|ing))", re.I)
 # terms to read and accept through a link (SuccessFactors' privacy statement), then the window's 'accept' button
 _TERMS_LINK = re.compile(r"^\s*(?:lire et accepter|read and accept|accepter|accept)\b.{0,60}(?:d[ée]claration|politique|"
                          r"privacy|confidentialit|conditions|terms|data|donn[ée]es)", re.I)
@@ -1772,6 +2004,82 @@ _CONSENT = re.compile(r"mentions|information|donn[ée]es|cocher la case|consent|
                       r"je confirme|je reconnais|j.ai pris connaissance|j.accepte de transmettre|donn[ée]es de candidature", re.I)
 _MARKETING = re.compile(r"newsletter|offres? (?:commerciales|partenaires)|marketing|partenaires|partners|promotion|"
                         r"alertes?|job alerts?|recevoir|receive|communications? (?:commerciales|marketing)", re.I)
+# a privacy agreement asked in a window over the form (Eightfold, 18 Dec 2026: STMicroelectronics, once the CV is read,
+# 'Accord de confidentialité des données … veuillez cliquer sur « Accepter » pour continuer', 'Annuler' / 'Je suis d'accord';
+# the window covered the form and its country list stayed empty): its button that agrees, pressed when the user allows the
+# terms. Never a cookie banner (refused elsewhere), marketing, an arbitration, a window holding a form, nor a sending button
+_PRIVACY_WINDOW = re.compile(r"confidentialit|donn[ée]es (?:personnelles|de candidature)|personal data|privacy|"
+                             r"data (?:privacy|protection|processing)|\brgpd\b|\bgdpr\b|traitement de (?:vos|mes) donn", re.I)
+_WINDOW_OK = re.compile(r"^\s*(?:je suis d.accord|d.accord|accepter|j.accepte|accept|i accept|i agree|agree)\s*$", re.I)
+# a window whose words make its one button the agreement (STMicroelectronics' 'ST Recruiting Privacy Terms', 18 Dec 2026:
+# 'By engaging with us (clicking one of the Call-To-Action buttons) you are subject to the Privacy Terms', its only button
+# 'Find Your Next Adventure'); never a refusal, a closing cross nor a link to the policy itself
+_WINDOW_ONE = re.compile(r"\b(?:by|en) (?:engaging|clicking|cliquant|continuing|continuant|poursuivant|using|utilisant)\b|"
+                         r"click(?:ing)? .{0,40}(?:accept|agree|button)|cliqu\w* sur .{0,30}(?:accepter|bouton|continuer)", re.I)
+_WINDOW_NO = re.compile(r"^\W*(?:no|non|annuler|cancel|refus\w*|declin\w*|reject\w*|rejeter|close|fermer|later|plus tard|x|×)?\W*$|"
+                        r"^\W*(?:no|non|annuler|cancel|refus\w*|declin\w*|reject\w*|rejeter|close|fermer)\b", re.I)
+# a window's button that ends something (the application's last step): never pressed as an agreement
+_WINDOW_ENDS = re.compile(r"confirm|valid|termin|finish|finalis|complete|compl[ée]ter|done\b|soumet|subm", re.I)
+_WINDOWS = r"""() => {
+  for (const e of document.querySelectorAll('[data-jw]')) e.removeAttribute('data-jw');
+  const out = [];
+  [...document.querySelectorAll('[role=dialog], [role=alertdialog], [aria-modal=true]')].forEach((d, i) => {
+    const r = d.getBoundingClientRect(), cs = getComputedStyle(d);
+    if (!r.width || !r.height || cs.visibility === 'hidden' || cs.display === 'none') return;
+    if (d.querySelector('input:not([type=hidden]), select, textarea')) return;  // a form in a window: never agreed for
+    const buttons = [];
+    [...d.querySelectorAll('button, [role=button], a')].forEach((b, j) => {
+      if (!b.getBoundingClientRect().width) return;
+      if (b.tagName === 'A' && b.target === '_blank') return;  // the policy itself, opened beside: never the agreement
+      b.setAttribute('data-jw', i + '-' + j);
+      buttons.push({id: i + '-' + j, text: (b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()});
+    });
+    out.push({text: (d.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 2000), buttons});
+  });
+  return out;
+}"""
+
+
+def _after_window(page):
+    """The form once the window agreed to is gone: the website reads the CV only then and fills its form (ST: the country,
+    then a region list drawn 1-2 s later), its requests done, 6 s at most."""
+    page.wait_for_timeout(800)
+    try:
+        page.wait_for_load_state("networkidle", timeout=6000)
+    except Exception:
+        pass
+    page.wait_for_timeout(700)
+
+
+def _agree_privacy_window(page, note=lambda m: None) -> bool:
+    """A window over the form asking to agree to the website's privacy terms: its 'I agree' pressed (_PRIVACY_WINDOW).
+    Only called when the user allows the terms. -> True when one was pressed."""
+    try:
+        wins = page.evaluate(_WINDOWS)
+    except Exception:
+        return False
+    for w in wins:
+        said = w["text"]
+        if not _PRIVACY_WINDOW.search(said) or re.search(r"cookie|traceur|tracker", said, re.I) or \
+                _MARKETING.search(said) or _NEVER_AGREE.search(said):
+            continue
+        ok = next((b for b in w["buttons"] if _WINDOW_OK.match(b["text"])), None)
+        some = [b for b in w["buttons"] if not _WINDOW_NO.match(b["text"])]
+        if ok is None and len(some) == 1 and _WINDOW_ONE.search(said):
+            ok = some[0]
+        if not ok or _FINAL_SEND.search(ok["text"]) or _SENDS.search(ok["text"]) or _WINDOW_ENDS.search(ok["text"]):
+            continue  # 'En cliquant sur Postuler, vous acceptez…' [Postuler]: that window sends the application, never pressed
+        loc = page.locator(f'[data-jw="{ok["id"]}"]').first
+        try:
+            loc.click(timeout=3000)
+        except Exception:
+            try:
+                loc.dispatch_event("click", timeout=2000)
+            except Exception:
+                continue
+        note(f"the website's privacy agreement accepted ('{ok['text'][:30]}': you allowed its terms)")
+        return True
+    return False
 
 
 def _text(f: dict) -> str:
@@ -1873,7 +2181,9 @@ def fill_account(frame, scan: dict, acct: dict, allow_terms: bool, roles=None, r
                 text = f.get("label") or f.get("group") or f.get("near") or ""
                 if f.get("label") and len(f["label"]) < 25 and f.get("group"):  # SII: 'Validation' under 'Consentement et
                     text = f"{f['label']} {f['group'][:200]}"                    # validation': its heading says what it is
-                required = f.get("required") or re.search(r"\*\s*$|^\W*\*", text.strip())  # Phenom: '* J'accepte...'
+                # Phenom: '* J'accepte...'; ICM (18 Dec 2026): '… des données personnelles … (case obligatoire)'
+                required = f.get("required") or re.search(r"\*\s*$|^\W*\*|\((?:case |champ )?obligatoire\)|"
+                                                          r"\((?:required|mandatory)\)", text.strip(), re.I)
                 consent = _TERMS.search(text) or (required and _CONSENT.search(text))
                 if role == "terms" or (consent and not _MARKETING.search(text)):
                     if not f["checked"]:
@@ -2335,6 +2645,27 @@ def _intro_step(scans):
     return found[0] if len(found) == 1 else None
 
 
+# a page between the job board and the recruiter's website (stage.fr, 18 Dec 2026: 'Tu vas quitter stage.fr pour postuler
+# sur le site du recruteur ou de son partenaire.' [Continuer] [Revenir à l'offre]): its 'Continuer' only leads there
+_LEAVING = re.compile(r"(?:tu vas|vous allez|you are about to|you(?:'re| are| will be)) (?:quitter|[êe]tre redirig|leave|"
+                      r"leaving|be redirected)|redirig[ée]e?s? vers le site|redirected to (?:the|an?) (?:recruiter|employer|"
+                      r"company|external|partner)", re.I)
+_LEAVE_GO = re.compile(r"^\s*(?:continuer|continue|poursuivre|proceed|acc[ée]der au site|aller sur le site|visit (?:the )?"
+                       r"(?:site|website)|go to (?:the )?(?:site|website))\s*[→›»>]?\s*$", re.I)
+
+
+def _leave_step(scans):
+    """A page with no field saying the application goes on at the recruiter's website, and its one 'Continuer': -> (frame,
+    button) or None. Never a button that sends (_SENDS_FINAL)."""
+    if any(f["type"] != "hidden" for _, sc in scans for f in sc["fields"]) or any(sc.get("files") for _, sc in scans):
+        return None
+    if not any(_LEAVING.search(f"{sc['title']} {sc.get('heading', '')} {sc.get('body', '')[:1500]}") for _, sc in scans):
+        return None
+    found = [(fr, b) for fr, sc in scans for b in sc["buttons"]
+             if _LEAVE_GO.match(b["text"]) and not _SENDS_FINAL.search(b["text"])]
+    return found[0] if len(found) == 1 else None
+
+
 def _files_asked(scans, job, note=lambda m: None) -> dict:
     """Nothing the app fills on the page, a file field asked: a website that starts with the CV (_CV_FIRST), unless its
     only file fields are for the letter (SFR, 26 Nov 2026: 'Joindre le CV actuel de mon espace personnel' chosen,
@@ -2453,18 +2784,62 @@ _EXISTS = re.compile(r"(?:compte|adresse (?:e-?mail|mail|[ée]lectronique)|e-?ma
 _SENDS = re.compile(r"postul|apply|candidat|submit|soumettre|envoyer|send|bewerb|transmettre", re.I)
 
 
+class _Sent:
+    """The requests a page sends from now on (a CV given: its upload, its reading). wait(): until they are answered and the
+    page has been quiet 1 s (ICM, 18 Dec 2026: its CV uploaded then read in 5 s, its next step drawn after; the app read the
+    page at 4 s and stopped), 12 s at most; nothing sent still open: no wait."""
+
+    def __init__(self, page):
+        self.page, self.urls, self.open = page, [], set()
+        for ev, fn in self._events():
+            page.on(ev, fn)
+
+    def _events(self):
+        return (("request", self._sent), ("requestfinished", self._done), ("requestfailed", self._done))
+
+    def _sent(self, r):
+        self.urls.append(r.url)
+        if r.method != "GET":  # an upload, a form sent to be read (never the page's pictures and scripts)
+            self.open.add(r)
+
+    def _done(self, r):
+        self.open.discard(r)
+
+    def wait(self, most: int = 12000) -> int:
+        if not self.open:
+            return 0
+        quiet = spent = 0
+        while spent < most and quiet < 1000:
+            self.page.wait_for_timeout(250)
+            spent += 250
+            quiet = 0 if self.open else quiet + 250
+        return spent
+
+    def close(self):
+        for ev, fn in self._events():
+            try:
+                self.page.remove_listener(ev, fn)
+            except Exception:
+                pass
+
+
 def _cv_first(page, scans, job, note) -> bool:
     """A website that starts with the CV (Taleez, Softy, Phenom): the CV chosen for the offer, once; the website reads it.
     -> True when it was given (the page is read again)."""
     if (job.get("dry_run") and not job.get("dry_cv")) or job.get("_cv_done") or not job.get("cv_path"):
         return False
-    if not attach_cv(scans, job["cv_path"], note, cv_filename(job["values"])):
-        return False
-    job["_cv_done"] = True
-    if job.get("letter_path") and attach_letter(scans, job["letter_path"], note,
-                                                cv_filename(job["values"]).replace("CV", "Lettre", 1)):
-        job["_letter_done"] = True  # CNRS: 'Votre CV *' and 'Votre Lettre de Motivation *', files both
-    page.wait_for_timeout(4000)
+    sent = _Sent(page)
+    try:
+        if not attach_cv(scans, job["cv_path"], note, cv_filename(job["values"])):
+            return False
+        job["_cv_done"] = job["_cv_first"] = True  # (the message at the end: the CV was given, never 'attach your CV')
+        if job.get("letter_path") and attach_letter(scans, job["letter_path"], note,
+                                                    cv_filename(job["values"]).replace("CV", "Lettre", 1)):
+            job["_letter_done"] = True  # CNRS: 'Votre CV *' and 'Votre Lettre de Motivation *', files both
+        page.wait_for_timeout(4000)
+        sent.wait()  # still reading it: its answer awaited
+    finally:
+        sent.close()
     return True
 
 
@@ -2645,8 +3020,25 @@ def _drive(page, job, note, accounts_path, max_steps):
             f"{sc['title']} {sc.get('heading', '')} {sc.get('body', '')[:1500]}")), None)
         if app_open:
             frame, scan = app_open
-        kind = page_kind(scan)
         here = tried.setdefault(url, set())
+        if not app_open and not any(f["type"] != "hidden" for _, sc in scans for f in sc["fields"]) and \
+                len(scan["buttons"]) <= 15 and (_GONE.search(f"{scan['title']} {scan.get('heading', '')}") or
+                                                 _GONE_BODY.search(scan.get("body", ""))):
+            return page, {"state": "gone", "message": "This offer's page no longer exists on the website: the offer is "
+                          "probably filled or closed."}
+        leave = None if app_open else _leave_step(scans)
+        if leave and _button_id(leave[1]) in here:
+            # pressed, and still here (stage.fr to HelloWork, 18 Dec 2026: its server answered the same page): the user's
+            return page, {"state": "needs_user", "filled": [], "message": "This page sends the application on to the "
+                          f"recruiter's website but did not open it for the app: press '{leave[1]['text'][:30]}' in the "
+                          "window, then click 'Continue'."}
+        if leave:
+            here.add(_button_id(leave[1]))
+            note(f"on to the recruiter's website: '{leave[1]['text'][:30]}'")
+            page = _click(leave[0], leave[1], page)
+            steps += 1
+            continue
+        kind = page_kind(scan)
         cands = [] if app_open else apply_candidates(scans, here)
         saved_apply = _saved_button(scan, memory, "apply", here)
         if kind == "other" and (cands or saved_apply):
@@ -2835,26 +3227,26 @@ def _drive(page, job, note, accounts_path, max_steps):
                 values["email"] = acct["email"]  # the account this form makes (or signs in with) is the app's
             filled = []
             if job.get("cv_path") and (not job.get("dry_run") or job.get("dry_cv")) and not job.get("_cv_done"):
-                asked = []  # what the page requests once the CV is attached: a website reading it sends it to be read
-                listen = lambda r: asked.append(r.url)  # noqa: E731
-                page.on("request", listen)
+                sent = _Sent(page)  # what the page requests once the CV is attached: a website reading it sends it to be read
                 try:
                     was = _form_state(scans)
                     if attach_cv(scans, job["cv_path"], note, cv_filename(job["values"])):
                         job["_cv_done"] = True
                         filled.append("cv")
                         page.wait_for_timeout(800)
-                        if asked or _form_state(scans) != was or not FAST_CV:
+                        if sent.urls or _form_state(scans) != was or not FAST_CV:
                             # a website reading the CV (it sent it, or it locked / changed its form: BPCE, Thales) fills
                             # some fields itself: 2.5 s in all, as always. Nothing asked, nothing changed: 1.7 s saved.
                             page.wait_for_timeout(1700)
+                            sent.wait()  # still reading it: its answer awaited
+                        for _ in range(3):  # (ST: its own privacy terms, then Eightfold's agreement once the CV is read)
+                            if not (job.get("allow_terms") and _agree_privacy_window(page, note)):
+                                break
+                            _after_window(page)
                         scans = _still_scan(page)
                         frame, scan = _main(scans)
                 finally:
-                    try:
-                        page.remove_listener("request", listen)
-                    except Exception:
-                        pass
+                    sent.close()
             if job.get("letter_path") and (not job.get("dry_run") or job.get("dry_cv")) and not job.get("_letter_done") \
                     and attach_letter(scans, job["letter_path"], note, cv_filename(job["values"]).replace("CV", "Lettre", 1)):
                 job["_letter_done"] = True
@@ -2863,6 +3255,10 @@ def _drive(page, job, note, accounts_path, max_steps):
                 filled += fill_frame(fr, values, job.get("letter", ""), sc, roles)
             if "cv" in filled:
                 filled += _refill(page, values, job.get("letter", ""), roles)
+                if job.get("allow_terms") and _agree_privacy_window(page, note):  # asked late, over the form just filled:
+                    _after_window(page)  # what its window kept from being filled, now (never a field already filled)
+                    for fr, sc in _still_scan(page):
+                        filled += fill_frame(fr, values, job.get("letter", ""), sc, roles)
             # a question drawn late; and its readings marked the fields anew: the steps below act on the page as it is now,
             # never on the marks of the reading before (Datadog, 27 Nov 2026: the consent lists then missed)
             late, scans = _late(page, values, job.get("letter", ""), roles)
@@ -2913,11 +3309,26 @@ def _drive(page, job, note, accounts_path, max_steps):
                              "(kept in Settings).")
             elif acct and acct.get("state") != "created":
                 set_account(site, accounts_path, state="created")
+            # (and its 'Continuer' once 'Ajouter' was pressed: Dassault Aviation, Mitsubishi Electric, Lynred, 18 Dec 2026,
+            # the page after 'Ajouter' holding a degree list was taken for the application and the app stopped there)
+            step = _cv_step(scans, job) if "cv" in filled or (job.get("_cv_uploaded") and not job.get("_cv_next")) else None
+            if step:
+                # the CV given at a CV step read as the application by a free model (Dassault Aviation on Talentsoft, 18 Dec
+                # 2026, signed in: its 'Ajouter' never pressed, the rest of the application never shown): its own steps
+                fr, b, what = step
+                if what == "upload":
+                    job["_cv_uploaded"] = True
+                else:
+                    job["_cv_next"] = job.get("_cv_next", 0) + 1
+                note(f"CV step: '{b['text'][:30]}'")
+                seen.clear()
+                page = _click(fr, b, page)
+                continue
             if filled:
                 todo = ("your CV and cover letter are attached: check them and submit" if "letter" in filled else
                         "your CV is attached: check them, add your letter if the form takes one, and submit") if "cv" in filled \
                     else ("your CV was given at the website's CV step: check them, add your letter if the form takes one, "
-                          "and submit") if job.get("_cv_uploaded") or job.get("_cv_next") \
+                          "and submit") if job.get("_cv_uploaded") or job.get("_cv_next") or job.get("_cv_first") \
                     else "check them, attach your CV and letter, and submit"
                 return page, {"state": "filled", "filled": sorted(set(filled)), "message": f"{len(set(filled))} kind(s) of "
                               f"field filled: {todo}." + extra}
@@ -2942,7 +3353,7 @@ def _drive(page, job, note, accounts_path, max_steps):
         if kind == "offer_page" and plan and page_kind(scan) == "other" and not cands and not uploads \
                 and not (saved_apply and _button_id(saved_apply) not in here) \
                 and not (planned and _button_id(planned) not in here and not _sends_form(planned)
-                         and not _NOT_APPLY.search(planned.get("text") or "")):
+                         and not _NOT_APPLY.search(planned.get("text") or "") and not _other_offer(planned)):
             # an AI reading says 'offer page' where nothing opens an application: the page's own steps instead (Parrot, 26 Nov
             # 2026, signed in: 'Q 1/3 : A partir de quand êtes vous disponible ?' read as an offer page by a free model; the
             # app stopped at 'the application did not open' where, without the reading, it answers and goes on)
@@ -2958,7 +3369,8 @@ def _drive(page, job, note, accounts_path, max_steps):
             # nor one the rules know never opens an application (Coexya, 26 Nov 2026: the CV read, its form not shown yet,
             # an AI reading chose 'Créer une alerte'; a job alert, a share, a sign-in with LinkedIn, a spontaneous application)
             pick = next(((frame, b) for b in (saved_apply, planned) if b and _button_id(b) not in here
-                         and not _sends_form(b) and not _NOT_APPLY.search(b.get("text") or "")), None) or \
+                         and not _sends_form(b) and not _NOT_APPLY.search(b.get("text") or "") and not _other_offer(b)),
+                        None) or \
                 (cands[0] if cands else None)
             if pick is None:
                 if uploads and _cv_first(page, scans, job, note):
@@ -2982,6 +3394,12 @@ def _drive(page, job, note, accounts_path, max_steps):
                 if mail:
                     return page, {"state": "by_email", "mail": mail, "message": f"This offer is applied to by email: write to "
                                   f"{mail} with your CV and cover letter."}
+                try:  # its 'Postuler' showed where to apply: a job board where the user has their own account
+                    board = apply_elsewhere(page)
+                except Exception:
+                    board = None
+                if board:
+                    return page, {"state": "no_form", "filled": [], "message": _elsewhere_msg(board)}
                 return page, {"state": "needs_user", "message": "The app pressed this page's 'Postuler / Apply' and the "
                               "application did not open: open it in the window, then click 'Continue'."}
             fr, b = pick
@@ -3248,6 +3666,12 @@ def _drive(page, job, note, accounts_path, max_steps):
             claude_forms.forget_plan(*site_sig)
         except OSError:
             pass
+    try:
+        board = apply_elsewhere(page)
+    except Exception:
+        board = None
+    if board:
+        return page, {"state": "no_form", "filled": [], "message": _elsewhere_msg(board)}
     return page, {"state": "no_form", "filled": [], "message": "No application form found on this page: open it in the window "
                   "(sign in, click 'Postuler / Apply'), then click 'Continue'."}
 
@@ -3678,6 +4102,11 @@ class ApplyWindow:
                         # the page still drawn, with its 'POSTULER' doing nothing): the offer is closed
                         status = {"state": "gone", "message": f"This offer's page answers 'not found' (HTTP {http}): the "
                                   "offer is probably filled or closed."}
+                    elif (http or 0) >= 500 and status.get("state") == "no_form" and not status.get("filled"):
+                        # the website itself failing (Positive Thinking's iCIMS, 18 Dec 2026: '504 Gateway Timeout' on every
+                        # page), never 'no form found'; a robot check (Cloudflare answers 503 too) stays 'needs you'
+                        status = {"state": "no_form", "message": f"The website is not working right now (HTTP {http}, an "
+                                  "error on its side): try this offer again later."}
                     self.pages[uid] = page
                     if kind != "open" or not any(it[0] == "open" for it in list(self.todo)):
                         page.bring_to_front()  # not when the next offer opens now: its own tab comes to the front

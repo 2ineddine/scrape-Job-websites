@@ -1672,8 +1672,10 @@ _LETTER_FILE = re.compile(r"lettre|cover|motivation|letter|anschreiben", re.I)
 
 def attach_letter(scans, letter_path, note=lambda m: None, name: str = "") -> int:
     """The offer's cover letter (its PDF, written in the app) into the form's letter field: a file field that says
-    'Lettre de motivation' / 'Cover letter', never a CV field, never one already holding a file. Never sent."""
-    if not letter_path or not Path(letter_path).exists():
+    'Lettre de motivation' / 'Cover letter', never a CV field, never one already holding a file. Never sent.
+    letter_path may be a function making the letter (the AI writes it, LaTeX compiles it): called only when the form
+    has such a field, so a letter is written only for the forms that take one."""
+    if not letter_path or (not callable(letter_path) and not Path(letter_path).exists()):
         return 0
     done = 0
     for fr, sc in scans:
@@ -1682,6 +1684,16 @@ def attach_letter(scans, letter_path, note=lambda m: None, name: str = "") -> in
             own = f.get("label") or f.get("aria") or text
             if f.get("has") or not _LETTER_FILE.search(own) or (_CV_FILE.search(own) and not _LETTER_FILE.search(f.get("label") or "")):
                 continue
+            if callable(letter_path):  # the form takes a letter: written now, once
+                note("this form takes a cover letter: writing it (AI)…")
+                try:
+                    letter_path = letter_path() or ""
+                except Exception as e:  # noqa: BLE001 - no letter: the field is left to the user
+                    LOG.info("cover letter not made: %s", e)
+                    letter_path = ""
+                if not letter_path or not Path(letter_path).exists():
+                    note("no cover letter could be written: its field is left to you")
+                    return 0
             try:
                 fr.locator(f'[data-jff="{f["id"]}"]').set_input_files(
                     {"name": name or Path(letter_path).name, "mimeType": "application/pdf",
@@ -1706,6 +1718,8 @@ def attach_cv(scans, cv_path, note=lambda m: None, name: str = "") -> int:
     already holding a file. The form is never sent. -> the number of fields that took it."""
     if not cv_path or not Path(cv_path).exists():
         return 0
+    if Path(cv_path).name.startswith("CV_"):  # the offer's tracked CV, named after its headline: the name it was made with
+        name = Path(cv_path).name  # (24 Dec 2026: uploaded as 'CV_First_Last.pdf', unlike the same CV downloaded)
     done = 0
     every = [(fr, f) for fr, sc in scans for f in sc.get("files", [])]
     for fr, f in every:
@@ -2784,13 +2798,18 @@ _EXISTS = re.compile(r"(?:compte|adresse (?:e-?mail|mail|[ée]lectronique)|e-?ma
 _SENDS = re.compile(r"postul|apply|candidat|submit|soumettre|envoyer|send|bewerb|transmettre", re.I)
 
 
+_TRACKERS = re.compile(r"google-analytics|googletagmanager|/collect\b|doubleclick|hotjar|segment\.(?:io|com)|sentry|"
+                       r"datadog|newrelic|nr-data|clarity\.ms|facebook\.com/tr|linkedin\.com/(?:px|li)|matomo|piwik|"
+                       r"mixpanel|amplitude|fullstory|optimizely|/beacon|/telemetry|/analytics", re.I)
+
+
 class _Sent:
     """The requests a page sends from now on (a CV given: its upload, its reading). wait(): until they are answered and the
     page has been quiet 1 s (ICM, 18 Dec 2026: its CV uploaded then read in 5 s, its next step drawn after; the app read the
     page at 4 s and stopped), 12 s at most; nothing sent still open: no wait."""
 
     def __init__(self, page):
-        self.page, self.urls, self.open = page, [], set()
+        self.page, self.urls, self.open, self.posted = page, [], set(), 0
         for ev, fn in self._events():
             page.on(ev, fn)
 
@@ -2801,6 +2820,9 @@ class _Sent:
         self.urls.append(r.url)
         if r.method != "GET":  # an upload, a form sent to be read (never the page's pictures and scripts)
             self.open.add(r)
+            kind = getattr(r, "resource_type", "xhr")
+            if kind in ("xhr", "fetch", "document", "other") and not _TRACKERS.search(r.url or ""):
+                self.posted += 1  # an analytics beacon answered at once never ends the CV's reading wait
 
     def _done(self, r):
         self.open.discard(r)
@@ -2823,6 +2845,20 @@ class _Sent:
                 pass
 
 
+def _read_cv_wait(page, sent, most: int = 4000):
+    """The moment a CV-first website takes to read the CV given: 4 s at most, as always, but over as soon as what it
+    sent (the upload, the reading) was answered and the page stayed quiet 1 s; nothing sent yet, the 4 s are kept
+    (a website starting its upload late)."""
+    spent = quiet = 0
+    while spent < most:
+        page.wait_for_timeout(250)
+        spent += 250
+        quiet = quiet + 250 if sent.posted and not sent.open else 0
+        if quiet >= 1000 and spent >= 1250:
+            break
+    return spent
+
+
 def _cv_first(page, scans, job, note) -> bool:
     """A website that starts with the CV (Taleez, Softy, Phenom): the CV chosen for the offer, once; the website reads it.
     -> True when it was given (the page is read again)."""
@@ -2836,7 +2872,7 @@ def _cv_first(page, scans, job, note) -> bool:
         if job.get("letter_path") and attach_letter(scans, job["letter_path"], note,
                                                     cv_filename(job["values"]).replace("CV", "Lettre", 1)):
             job["_letter_done"] = True  # CNRS: 'Votre CV *' and 'Votre Lettre de Motivation *', files both
-        page.wait_for_timeout(4000)
+        _read_cv_wait(page, sent)
         sent.wait()  # still reading it: its answer awaited
     finally:
         sent.close()
@@ -3956,18 +3992,20 @@ class ApplyWindow:
                 self.wake.wait()
 
     def _letter(self, uid, job, fut):
-        """The offer's short message, written in the background since it was asked: waited for here (its page already
-        open) and kept with the offer's status (the app shows it, a resume uses it)."""
+        """What was prepared in the background since the offer was asked (its short message; the CV made for it and its
+        cover letter PDF when the app makes them): waited for here, its page already open, and kept with the offer's
+        status (the app shows it, a resume uses it). A CV or letter prepared replaces the job's."""
         if fut is None:
             return job
         if not fut.done():
-            self._set(uid, state="working", message="The offer is open; writing its short message (AI)…")
+            self._set(uid, state="working", message="The offer is open; writing its short message and making its CV…")
         try:
-            extra = fut.result(timeout=180) or {}
+            extra = fut.result(timeout=240) or {}
         except Exception as e:
             extra = {"letter": "", "letter_note": f"no message written: {str(e)[:150] or type(e).__name__}"}
         self._set(uid, letter=extra.get("letter", ""), letter_note=extra.get("letter_note", ""))
-        return {**job, "letter": extra.get("letter", "")}
+        ready = {k: extra[k] for k in ("cv_path", "letter_path") if extra.get(k) and Path(extra[k]).exists()}
+        return {**job, "letter": extra.get("letter", ""), **ready}
 
     def _start(self):
         if self.thread is None or not self.thread.is_alive():
@@ -4144,6 +4182,9 @@ def form_message(applicant: dict, lines: list[str]) -> str:
     the name; never more than MAX_LINES lines, whatever the AI returned."""
     name = applicant.get("name") or " ".join(x for x in (applicant.get("first_name"), applicant.get("last_name")) if x)
     body = [_one_line(x) for x in lines if (x or "").strip()][:MAX_LINES - 2]
+    from .cvlib import offer_language
+    if body and offer_language("", " ".join(body)) == "EN":  # written in English (an English offer, the English CV)
+        return "\n".join(["Dear Hiring Manager,", *body, f"Kind regards, {name}".strip().rstrip(",")])
     return "\n".join(["Madame, Monsieur,", *body, f"Cordialement, {name}".strip().rstrip(",")])
 
 

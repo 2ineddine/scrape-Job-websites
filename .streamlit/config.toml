@@ -2,14 +2,14 @@
 base = "dark"
 primaryColor = "#2E5AAC"
 backgroundColor = "#081120"
-secondaryBackgroundColor = "#111D33"
+secondaryBackgroundColor = "#12203A"
 textColor = "#E4EAF4"
 linkColor = "#8FB3F5"
 linkUnderline = false
-borderColor = "#1F2E4A"
+borderColor = "#1A2842"
 showWidgetBorder = true
 baseRadius = "10px"
-buttonRadius = "999px"
+buttonRadius = "10px"
 # Telegraf only, also for code and the activity log; 'sans-serif' only draws a character Telegraf lacks (a Chinese title...)
 font = "PP Telegraf, sans-serif"
 headingFont = "PP Telegraf, sans-serif"
@@ -17,6 +17,7 @@ codeFont = "PP Telegraf, sans-serif"
 headingFontWeights = [800, 800, 800, 400, 400, 400]
 baseFontSize = 15
 dataframeHeaderBackgroundColor = "#0D1829"
+dataframeBorderColor = "#16233A"
 
 # Telegraf, served by the app itself (static/fonts): no font is downloaded from another website
 [[theme.fontFaces]]

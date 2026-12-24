@@ -26,6 +26,7 @@ are easier to review and trust.
 - Generates French cover letters and provides market statistics on skills, companies and salaries.
 - Opens application forms in a browser, fills saved details, uploads your CV and cover letter, and leaves submission to you.
 - Stores applications, statuses and notes, with CSV export.
+- Makes a CV for each application from your LaTeX CV library: it picks the best CV for the offer, and the AI adapts the profile and bullets to the offer's words. Every change is checked (same numbers, no new tool) and shown to you. The QR code and portfolio links carry a tag naming the company (`?ref=bnp-paribas-data-k3f9`), so your portfolio's visit log tells you who opened it.
 
 See [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) for the complete behavior and implementation details.
 
@@ -101,6 +102,7 @@ jobfinder/crawler.py      generic site reader
 jobfinder/adapters.py     job-platform readers
 jobfinder/analysis.py     AI analysis and CV matching
 jobfinder/apply.py        browser-based application filling
+jobfinder/cvlib.py        CV library, CV choice, per-offer adaptation and tracked QR codes
 jobfinder/llm.py          AI provider and model handling
 tests/                    automated tests
 docs/HOW-IT-WORKS.md      detailed reference

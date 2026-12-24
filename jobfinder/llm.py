@@ -188,6 +188,7 @@ def _wait_time(r, default):
 
 
 _OUT_CAP: dict = {}  # (provider, model) -> answer length the provider accepts (learned from its 'output tokens' limit)
+_THINK_REFUSED: set = set()  # Gemini models that refused the 'thinkingLevel' setting (HTTP 400): asked without it
 
 
 _LAST = threading.local()  # rate-limit headers of the last answer of this thread (Groq: requests left today)
@@ -203,7 +204,10 @@ def _post(url, headers, payload, timeout=90, retries=5, cap_key=None, max_wait=1
         except (requests.Timeout, requests.ConnectionError) as e:
             timeouts += 1
             if i == retries or timeouts >= max_timeouts:  # a model that is too slow once is retried once, not five times
-                raise AIError(f"Provider unreachable ({type(e).__name__}). Is the service running / reachable?")
+                if isinstance(e, requests.ReadTimeout):  # it is there, but too slow (a small local model on a busy computer)
+                    raise AIError(f"No answer from the AI within {timeout} s (timeout): the model is too slow or busy")
+                raise AIError(f"Provider unreachable ({type(e).__name__}): the AI service is not running or cannot be "
+                              "reached")
         else:
             out = re.search(r"output tokens[^.]*?Limit (\d+)", r.text, re.I) if r.status_code in (413, 429) else None
             if out and "max_tokens" in payload and payload["max_tokens"] > int(out[1]) * 0.9:
@@ -220,7 +224,7 @@ def _post(url, headers, payload, timeout=90, retries=5, cap_key=None, max_wait=1
                     _LAST.limited = True  # the caller sends fewer requests at once to this model
                     wait = _wait_time(r, delay)
                     if wait > max_wait:  # a daily quota, not a per-minute limit: waiting here would freeze the analysis
-                        per_day = re.search(r"per[ -]?day|daily|quota", r.text, re.I)
+                        per_day = re.search(r"per[ -]?day|daily", r.text, re.I)  # every Gemini refusal says "quota", per minute too
                         err = QuotaExhausted(f"{'Daily quota' if per_day else 'Rate limit'} of this model used up: it frees "
                                              f"up in about {wait / 60:.0f} min. Choose another model or provider in Settings, "
                                              "or try again later.")
@@ -253,8 +257,15 @@ def chat(provider, model, system, user, cfg, keys=None):
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     # automatic switching: another model is ready, so a busy or slow one is not waited for (a slow model timed out twice on
     # long CV-match prompts, 90 s each, then was asked again a minute later)
-    post = partial(_post, retries=1, max_wait=5, timeout=int(cfg.get("_timeout") or 60), max_timeouts=1) \
-        if cfg.get("auto_models") else _post  # cfg['_timeout']: a short request (a page's structure) waits less
+    if cfg.get("auto_models"):  # cfg['_timeout']: a short request (a page's structure) waits less
+        post = partial(_post, retries=1, max_wait=5, timeout=int(cfg.get("_timeout") or 60), max_timeouts=1)
+    elif cfg.get("_timeout"):
+        # one model and a user waiting (a card, the application window): the caller's deadline, never a second try after
+        # it. Measured 24 Dec 2026 with the local Ollama model: '_timeout' was ignored here, each request waited 90 s and
+        # was sent again; the abandoned retry kept the model busy for 3 more minutes, so the next request timed out too
+        post = partial(_post, timeout=int(cfg["_timeout"]), max_timeouts=1, max_wait=min(120, int(cfg["_timeout"])))
+    else:
+        post = _post
     if provider == "ollama":
         d = post(f"{base}/api/chat", {}, {"model": model, "messages": msgs, "stream": False, "format": "json"})
         return d["message"]["content"], d.get("prompt_eval_count", 0), d.get("eval_count", 0)
@@ -273,10 +284,22 @@ def chat(provider, model, system, user, cfg, keys=None):
             raise MalformedOutput(f"{model} gave an empty answer (it may have used its whole length thinking)")
         return text, u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
     if provider == "gemini":
-        d = post(f"{base}/models/{model}:generateContent", {"x-goog-api-key": key},
-                  {"systemInstruction": {"parts": [{"text": system}]},
-                   "contents": [{"role": "user", "parts": [{"text": user}]}],
-                   "generationConfig": {"responseMimeType": "application/json"}})
+        gen = {"responseMimeType": "application/json"}
+        if model.startswith("gemini-3") and model not in _THINK_REFUSED:
+            # Gemini 3 thinks at length by default: measured 24 Dec 2026 on one offer analysis, 1064 thinking tokens and
+            # 22 s; with thinkingLevel 'low', 9 s and the same verdict. Every card action (letter, adapted CV, interview
+            # prep) and every offer of a scan goes to Gemini first.
+            gen["thinkingConfig"] = {"thinkingLevel": "low"}
+        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": gen}
+        try:
+            d = post(f"{base}/models/{model}:generateContent", {"x-goog-api-key": key}, body)
+        except AIError as e:
+            if "thinkingConfig" not in gen or not re.search(r"HTTP 400.*think", str(e), re.I | re.S):
+                raise
+            _THINK_REFUSED.add(model)  # a model that does not take the setting: asked as before, from now on
+            gen.pop("thinkingConfig")
+            d = post(f"{base}/models/{model}:generateContent", {"x-goog-api-key": key}, body)
         u = d.get("usageMetadata", {})
         return d["candidates"][0]["content"]["parts"][0]["text"], u.get("promptTokenCount", 0), u.get("candidatesTokenCount", 0)
     if provider == "anthropic":
@@ -583,6 +606,7 @@ def _ask(step, user, schema, cfg, s, keys, system):
     raise MalformedOutput(f"Malformed AI output after retry: {last}")
 
 
+_DOWN = re.compile(r"unreachable|\(timeout\)")  # the service is down, or too slow to answer (_post)
 SHORT_WAIT = 90   # a better model free again within this time is waited for, instead of a weaker model taking the offer
 BUSY_WAIT = 300   # every model of the best level busy that long (seconds): the next level helps
 
@@ -594,6 +618,118 @@ def _billed_out(step, cfg) -> bool:
         USAGE["billed"] >= int(cfg.get("max_billed_calls", 100))
 
 
+def _set_aside(step, e, chain):
+    """A model that failed (not a quota, not one malformed answer) stays out for a while: a key refused or a model gone
+    for this run, an outage or a slow model 10 minutes (under all its keys), anything else a minute."""
+    pause = (3600 if re.search(r"Authentication|HTTP 40[0-9]|month", str(e))
+             else 600 if _DOWN.search(str(e)) else 60)  # too slow / down: not asked again for 10 minutes
+    _EXHAUSTED[step] = time.time() + pause
+    if _DOWN.search(str(e)):  # the service itself is down or slow: the same model under the other keys too
+        for other in chain:
+            if other[:2] == step[:2]:
+                _EXHAUSTED[other] = max(_EXHAUSTED.get(other, 0), time.time() + pause)
+    if re.search(r"HTTP 40[34]", str(e)) and _GONE.search(str(e)):
+        mark_gone(step, e)
+
+
+# A request the user waits for (a card's letter, adapted CV, interview prep: cfg['_timeout']) still unanswered after this
+# many seconds also goes to the next model, and the first good answer is used. Measured 24 Dec 2026 with the user's free
+# keys: Gemini 3.6 Flash gave no answer to a letter within 60 s, nor to an adapted CV within 90 s, then Groq wrote each in
+# 2 s; the card took 103 s. The slower request ends alone in the background (it is not cancelled: no answer is lost).
+RACE_AFTER = 15
+
+
+class _Kept:
+    """A raced request's stand-in for the database session: the answer to cache is kept here and written by the caller's
+    thread, so one session is never used by two threads."""
+
+    def __init__(self):
+        self.rows = []
+
+    def merge(self, row):
+        self.rows.append(row)
+
+    def commit(self):
+        pass
+
+
+def _race(first, others, user, schema, cfg, s, keys, system, chain):
+    """-> (the model that answered, its answer). `first` is asked (its place already taken); without an answer after
+    RACE_AFTER seconds (at most half the caller's deadline), the same request also goes to the first model of `others`
+    with a free place (a helper refused at once is replaced by the next one, 3 times at most). The first good answer wins;
+    all failed: the error of `first`. Each request gives its place back when it ends; a slow or failing model is set
+    aside as usual."""
+    import queue
+    box = queue.Queue()
+
+    def run(step):
+        kept = _Kept()
+        try:
+            box.put((step, _ask(step, user, schema, cfg, kept, keys, system), kept, None))
+        except BaseException as e:  # noqa: BLE001 - handed to the waiting caller
+            if isinstance(e, AIError) and not isinstance(e, (QuotaExhausted, MalformedOutput, RequestTooLarge, BudgetExceeded)):
+                _set_aside(step, e, chain)  # a loser's timeout too: the next card does not wait on that model again
+            box.put((step, None, kept, e))
+        finally:
+            _give(step)
+
+    threading.Thread(target=run, args=(first,), daemon=True, name="ai-race").start()
+    pending, errors, spare = 1, {}, iter(others)
+
+    def ask_next():  # the next model with a free place; one more request at most each time
+        for step in spare:
+            if _EXHAUSTED.get(step, 0) <= time.time() and _take(step, cfg):
+                threading.Thread(target=run, args=(step,), daemon=True, name="ai-race").start()
+                return step
+        return None
+    wait = min(RACE_AFTER, max(5.0, float(cfg.get("_timeout") or 60) / 2))
+    try:
+        got = box.get(timeout=wait)
+    except queue.Empty:
+        got, step = None, ask_next()
+        if step is not None:
+            pending += 1
+            LOG.info("AI: %s / %s has not answered in %.0f s: %s / %s asked too, the first answer is used",
+                     first[0], first[1], wait, step[0], step[1])
+    extra = pending - 1
+    while True:
+        step, obj, kept, err = got if got is not None else box.get()
+        got, pending = None, pending - 1
+        if err is None:
+            for row in kept.rows:
+                s.merge(row)
+            s.commit()
+            return step, obj
+        errors[step] = err
+        if step != first and first not in errors and extra < 3 and ask_next() is not None:
+            pending, extra = pending + 1, extra + 1  # the helper was refused at once (its per-minute limit): the next one
+        if not pending:
+            raise errors.get(first, err)
+
+
+_QUOTAS_READ = threading.Event()
+
+
+def _known_quotas(s):
+    """Once per launch: the daily quotas still used up (the quota record keeps when each one frees up) are not asked
+    again. Live check, 24 Dec 2026: after a restart each card asked the 10 used-up Gemini keys again (20 refusals for
+    one 'CV + letter') before Groq answered. Read with the caller's session (a test's own database, never the real one)."""
+    if _QUOTAS_READ.is_set():
+        return
+    _QUOTAS_READ.set()
+    try:
+        record = get_setting(s, QUOTA_KEY, {}) or {}
+    except Exception:  # noqa: BLE001 - no settings table (a stand-in session): nothing known
+        return
+    now = time.time()
+    for k, e in (record.items() if isinstance(record, dict) else ()):
+        slot, _, model = k.partition("|")
+        until = (e or {}).get("until") or 0
+        if model and until - now > 60:
+            step = (slot.split("#")[0], model, slot)
+            _EXHAUSTED[step] = max(_EXHAUSTED.get(step, 0), until)
+
+
 def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):
     """One AI request, answered by the best model that can take it now (see LEVELS):
     - the best level first; within a level, rank order, each model taking as many requests at once as it accepts;
@@ -603,6 +739,7 @@ def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):
     - cfg['_max_level']: only models of that level or better (a second reading of a small model's answer); cfg['_no_wait']:
       never wait (that reading is skipped instead)."""
     _LAST.step = None
+    _known_quotas(s)
     chain = model_chain(cfg, keys)
     if cfg.get("_max_level"):
         chain = [x for x in chain if level(x) <= int(cfg["_max_level"])]
@@ -616,7 +753,7 @@ def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):
             _LAST.step = step
             return schema.model_validate_json(row.value)
     patience = 0 if cfg.get("_no_wait") else SHORT_WAIT
-    last, tried, t_start, spill = None, set(), time.time(), False
+    last, tried, t_start, spill, slips = None, set(), time.time(), False, {}
     while True:
         now = time.time()
         usable = [x for x in chain if x not in tried and not _billed_out(x, cfg)]
@@ -635,9 +772,15 @@ def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):
             if not _take(step, cfg):  # serving as many offers as it accepts: the next model of the level takes this one
                 busy = True
                 continue
+            race = bool(cfg.get("_timeout")) and len(chain) > 1  # the user waits: a slow model is raced, not waited for
             try:
-                obj = _ask(step, user, schema, cfg, s, keys, system)
-                USAGE["model"], _LAST.step = f"{step[0]} / {step[1]}", step
+                if race:
+                    # helpers: good models only (never a small or a billed one), another provider first
+                    others = sorted((x for x in free if x[:2] != step[:2] and level(x) < WEAK_LEVEL), key=lambda x: x[0] == step[0])
+                    won, obj = _race(step, others, user, schema, cfg, s, keys, system, chain)
+                else:
+                    won, obj = step, _ask(step, user, schema, cfg, s, keys, system)
+                USAGE["model"], _LAST.step = f"{won[0]} / {won[1]}", won
                 return obj
             except BudgetExceeded:
                 raise
@@ -646,24 +789,22 @@ def call_json(user, schema, cfg, s, keys=None, system=SYSTEM):
             except (MalformedOutput, RequestTooLarge) as e:
                 last = e
                 tried.add(step)  # not asked again for THIS request
+                # the same model under its other keys gives the same answer: a prompt too long for it at once, an answer
+                # it cannot shape as JSON after two keys (live check, 24 Dec 2026: Groq's gpt-oss-120b refused the same
+                # letter on its 5 keys, 2.5 s each, before NVIDIA wrote it)
+                slips[step[:2]] = slips.get(step[:2], 0) + 1
+                if isinstance(e, RequestTooLarge) or slips[step[:2]] >= 2:
+                    tried.update(x for x in chain if x[:2] == step[:2])
                 if len(chain) == 1:
                     raise
             except AIError as e:
                 last = e
                 if len(chain) == 1:
                     raise
-                # a key refused or a model gone stays out of this run; an outage or a busy model only for a moment
-                pause = (3600 if re.search(r"Authentication|HTTP 40[0-9]|month", str(e))
-                         else 600 if "unreachable" in str(e) else 60)  # too slow / down: not asked again for 10 minutes
-                _EXHAUSTED[step] = time.time() + pause
-                if "unreachable" in str(e):  # the service itself is down or slow: the same model under the other keys too
-                    for other in chain:
-                        if other[:2] == step[:2]:
-                            _EXHAUSTED[other] = max(_EXHAUSTED.get(other, 0), time.time() + pause)
-                if re.search(r"HTTP 40[34]", str(e)) and _GONE.search(str(e)):
-                    mark_gone(step, e)
+                _set_aside(step, e, chain)
             finally:
-                _give(step)
+                if not race:  # a raced request gives its place back when it really ends (_race)
+                    _give(step)
             LOG.info("AI: %s / %s not available (%s), next model", step[0], step[1], str(last)[:100])
             break  # this model is out of this request: the levels are judged again
         else:

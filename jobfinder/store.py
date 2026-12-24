@@ -69,13 +69,24 @@ class MarketOffer(Base):  # kept between sessions (6 months): facts of each anal
     data = Column(JSON, default=dict)  # skills, degree, seniority, languages, remote, salary, CV gaps, website
 
 
-class MarketStats(Base):  # one snapshot every 15 days, kept between sessions
+class MarketStats(Base):  # the snapshots stored before the statistics history (moved into stats_runs when read)
     __tablename__ = "market_stats"
     id = Column(Integer, primary_key=True)
     created = Column(DateTime)
     period_start = Column(DateTime)
     period_end = Column(DateTime)
     data = Column(JSON, default=dict)
+
+
+class StatsRun(Base):  # kept between sessions until the user deletes it: one row each time statistics are computed
+    __tablename__ = "stats_runs"
+    id = Column(Integer, primary_key=True)
+    created = Column(DateTime, index=True)
+    kind = Column(String, default="market")  # scan (a scan's own figures) | market (15-day schedule) | manual (Compute now)
+    label = Column(String, default="")       # 'unfinished', 'resumed' (scans); the period (market)
+    period_start = Column(DateTime)
+    period_end = Column(DateTime)
+    data = Column(JSON, default=dict)        # market.figures(): bounded top-N lists (market.MAX_JSON)
 
 
 class Job(Base):
@@ -140,6 +151,22 @@ class CoverLetter(Base):
     tex_path = Column(String)
     pdf_path = Column(String)
     note = Column(Text)
+    created = Column(DateTime, default=utcnow)
+
+
+class TrackedCV(Base):  # kept between sessions, never wiped: which tag was given to which company
+    __tablename__ = "tracked_cvs"
+    id = Column(Integer, primary_key=True)
+    tag = Column(String, unique=True, index=True)
+    job_uid = Column(String, index=True, default="")
+    employer = Column(String, default="")
+    title = Column(String, default="")
+    offer_url = Column(String, default="")
+    design = Column(String, default="")
+    variant = Column(String, default="")  # ROLE_LANG
+    link = Column(String, default="")  # the PDF's portfolio links ('<tag>.pdf'; the QR code prints '<tag>.qr')
+    pdf_path = Column(String, default="")
+    note = Column(Text, default="")
     created = Column(DateTime, default=utcnow)
 
 
@@ -295,7 +322,7 @@ def delete_key(provider: str):
 def ensure_gitignore():
     g = APP_DIR / ".gitignore"
     have = g.read_text() if g.exists() else ""
-    add = [x for x in ("api_keys.txt", "data/", ".venv/", "__pycache__/") if x not in have]
+    add = [x for x in ("api_keys.txt", "data/", ".venv/", "__pycache__/", "CVs/") if x not in have]  # CVs: personal
     if add:
         g.write_text(have + ("\n" if have and not have.endswith("\n") else "") + "\n".join(add) + "\n")
 

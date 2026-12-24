@@ -13,6 +13,7 @@ Design: a job's publication date is established from EVIDENCE, never from a sing
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 
 from bs4 import Comment, NavigableString
@@ -258,16 +259,23 @@ def _label_before(ctx):
     return best
 
 
-def find_dates(text, now=None, dayfirst=None, limit=60000):
-    """Every date written in `text` with its role: pub (publication) | upd | end (deadline) | start | none (unlabelled)."""
-    now = now or utcnow()
-    t = str(text or "")[:limit]
+@lru_cache(maxsize=512)
+def _date_marks(t: str):
+    """The text normalised and every date-like mark in it: the same description is read several times by one filter
+    (its publication date, then whether it names several), each time 3-8 ms; its dates are interpreted per call."""
     t = re.sub(r"([a-z])([A-Z])", r"\1 \2", t).replace("_", " ")  # datePosted / date_publication
     t = re.sub(r"\s+", " ", norm(t))
     hits = []
     for rx, k in ((_ABS, "abs"), (_REL, "rel"), (_WORD_REL, "word")):
         hits += [(m.start(), m.end(), k, m) for m in rx.finditer(t)]
     hits.sort(key=lambda h: (h[0], -(h[1] - h[0])))
+    return t, tuple(hits)
+
+
+def find_dates(text, now=None, dayfirst=None, limit=60000):
+    """Every date written in `text` with its role: pub (publication) | upd | end (deadline) | start | none (unlabelled)."""
+    now = now or utcnow()
+    t, hits = _date_marks(str(text or "")[:limit])
     out, last_end = [], 0
     for s0, e0, k, m in hits:
         if s0 < last_end:  # overlaps the previous date

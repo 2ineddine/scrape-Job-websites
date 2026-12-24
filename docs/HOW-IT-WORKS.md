@@ -28,7 +28,7 @@ Optional: a LaTeX distribution (`latexmk`), to compile cover letters to PDF.
    uploaded file shows how many of its websites were searched: read, partly read, blocked or failed, and not reached
    (the scan stopped first). The websites not searched are listed under the bars at the end.
 
-The **Statistics** page shows the job market of the field, computed every 15 days from the offers the AI analysed: most requested skills, skills missing from the CV, companies hiring, cities, offers per week, contract, degree, seniority, languages, remote work, salaries stated and best CV matches. Each figure is compared with the previous 15 days. A skill counts only when the offer names it, so a model's guess is dropped; "skills missing from the CV" are the skills the offers name that the CV does not mention. The offers' facts are kept 6 months for it, even though each scan starts fresh. Tick "Update the statistics at the end of this scan" in step 3 to recompute them after a scan. The **AI quota** page shows what each AI key has left.
+The **Statistics** page keeps every computation of the statistics and compares two of them. A row is stored at the end of every scan (that scan's own figures, finished or not), every 15 days and after a scan with "Update statistics after this scan" ticked (the market of the last 15 days), and with **Compute now**. Each row holds the offers found, analysed and relevant, the relevance and CV-match spread, the offers per role family (robotics, computer vision, audio & speech, LLM & AI agents, data science & risk, machine learning, read from the title), contracts, the most requested skills and the skills missing from the CV with their share, companies, cities, offers per website, and for a scan the websites with 0 offers or an error, its duration and AI calls. A skill counts only when the offer names it, so a model's guess is dropped; "missing from your CV" are the skills the offers name that the CV does not mention. The offers' facts are kept 6 months for the 15-day statistics, even though each scan starts fresh. The **AI quota** page shows what each AI key has left.
 
 The **Results** page has five views: Relevant, To check, Not analysed, Excluded and All. The table uses the screen's
 width and shows 20 offers at once. Each offer shows the evidence for its date and place, how long it has been online,
@@ -40,6 +40,85 @@ open their pages again, and the AI does not analyse them again, which saves the 
 the same search profile, and a CV match only for the same CVs; an offer outside the new date range is hidden. Step 3
 shows how many offers are kept; **Delete them** deletes them and the current results, so the next scan reads and
 analyses everything again.
+
+## Screen reference
+
+The screens show titles, controls and results only. What each short label means:
+
+**Search › Career websites.** Every `websites*.html` next to `app.py` is read by itself at launch. A file added here is
+read (never executed) and read again at each launch. "Files changed: reloading clears the results" appears when a
+website was removed from a file. In the list of websites, search words, page numbers and tracking codes are removed
+from company URLs, so each website is read whole; country filters and job-board searches are kept.
+
+**Search › Your CV.** "Send my CV text to …": free plans may keep or use what they receive (check each provider's
+terms). **Your details** are kept on this computer only; the label says "add your name and email" until both are set.
+An empty postal code or city is taken from the address; an empty **LinkedIn URL** shows, in grey, the one of
+your CV, which the forms then get. "Leave to me" leaves that question of a form to you. Never
+answered: an arbitration agreement, a question about using AI to apply, the place of an office in another city, years
+of experience with one named skill. **Diversity questions** are the gender, race, veteran and disability questions of
+US-style forms. **Draft open questions with AI**: only with the providers allowed above, never on a website that asks
+for answers written without AI; a question the CV does not answer stays empty. **Website accounts**: when a website asks
+you to sign in, the app uses its account there or creates one with the account email (empty: the email above) and a
+strong password for that website alone, kept in `data/accounts.json`; captchas and email codes stay yours. **Accept
+site terms and required consent boxes**: off, every terms or consent box is left to you; a newsletter, job-alert or
+partner-offers box is never ticked, and no form is ever sent. **Saved answers** (shown once there is one): the
+questions you answered in the window (then Continue), kept in `data/answers.json` and filled next time; never a
+password, consent, code or long text.
+
+**Search › Analysis.** **Respect robots.txt** (see Safety). **Search Hellowork**: Hellowork's open page for each
+keyword of the profile. **Search LinkedIn and Indeed**: JobSpy, no account, 50 offers per keyword on Indeed. **Read
+LinkedIn with my account**: LinkedIn's job search in the app's own browser, where you signed in yourself (the app never
+types or keeps that password), last 24 hours, one click every 3 s. LinkedIn's and Indeed's terms forbid automated
+reading: your choice; the app stops at the first refusal or captcha and never gets around one. **Update statistics
+after this scan**: otherwise they are computed every 15 days. "N recent offers kept (24 h)": offers read in the last
+24 hours are not read or analysed again; **Delete them** also clears the current results (websites, settings, CVs and
+statistics stay). The chips beside Start: **AI ready** / **No AI key** (offers are then not analysed), **No CV**
+(offers are ranked, not compared with a CV). **Stop** ends every reading within about 15 s (a pause a website asked for, a page loading
+more offers); the offers already read are filtered and kept, and the websites it cut are listed as left to read, not
+as websites that failed. **Resume** reads only what is left, with that scan's range and profile and today's keys;
+**Start again** reads every website (offers of the last 24 h are reused). "N offers hidden by
+type": select those types in "Looking for" and analyse again.
+
+**Results.** "not stated": the website gives no publication date (or contract). **Online since**: the first day the
+app saw the offer, in this or an earlier scan. **To check** and **Excluded** show a **Why** column: a senior or lead
+role, a very short description, an AI that was unsure or scored low a title matching the profile (to check, and still
+compared with the CV), or the reason an offer was left out. **Apply › fill** opens the application in the app's window, signs in
+(or creates the account), fills everything and attaches the CV: you check and submit. **Continue**: after you acted in
+the window (signed in, solved a captcha, ticked a box). **Clear finished** takes finished applications off the list;
+their windows stay open. On the card, **CV + letter** makes both at once (Open and fill attaches them), **CV** makes
+the CV alone with its own QR code for this company, ★ marks the CV the offer's words choose, **Adapt to the offer**
+keeps the same facts, numbers and tools and shows every change. **Compare** and **Prepare** each make one AI call. **Applied here before**: your
+earlier applications at the same company ("mistral.ai" and "Mistral AI" are one company), with their day and status.
+
+**CVs.** The folder holds `<design>/source/preamble.tex` and `body_<ROLE>_<LANG>.tex` files, read again every time.
+**Design** is used for every new CV. **Visits** takes the portfolio's visit sheet downloaded as CSV (File › Download ›
+CSV).
+
+**Applications.** **After N days**: when an application with no answer comes back to "Follow up today". **Email** opens
+the follow-up in your mail program: add the address, check, send. **Done** notes it and hides it for N days, or until
+the company opens your portfolio. **Remove**: tick, then Save changes.
+
+**Settings.** **AI mode**: Free (the best free model first; xAI, billed, only when every free quota is out), Paid first
+(your paid models in order; the free tiers take over when a paid key fails), One model (when it is out, the analysis
+waits). "(tested)": checked on this app's tasks. API keys are stored in `api_keys.txt` on this computer and each is
+sent only to its own provider; a second key of a free tier gives the same models their own quota. Wanted topics: one
+per line, English or French; a topic also finds its translation. Excluded title words: an offer whose title has one is
+left out unless it also names a wanted role. Minimum relevance: offers scored below it are not listed as relevant.
+
+**Statistics.** **From** / **To**: the two stored rows compared (by default the latest one and the previous one of its
+kind: a scan with the scan before, a 15-day or manual snapshot with the one before). The cards give the second row's
+figures and their change; a green change is a good one (fewer websites with 0 offers, a shorter scan). **Insights**: up
+to five sentences, most important first, computed from the two stored rows only (no AI call, no credit used): a role
+family that grows or shrinks, the relevant offers, the average CV match, the share of offers matching the CV at 70 or
+more, a skill whose share moved, the skill most missing from the CV, new companies, websites that stopped giving offers
+or gave none twice in a row, a scan's duration. **Skills: change in share**: points gained or lost between the two rows.
+**Role families**: offers per family over every stored row of that kind (the relevant offers, all offers when none is
+relevant). **History**: tick rows, then **Delete N**; **Delete all** asks once more. Deleting removes only statistics
+rows, never an offer, an application, a CV or a tracked CV; a deleted row is left out of every comparison and trend.
+Rows stored by older versions of the app (every 15 days) are kept and shown as "Last 15 days".
+
+**AI quota.** Models in their order of use. Gemini resets around 09:00 (midnight Pacific time), Groq frees requests
+gradually over the day, Cohere's trial limit is monthly, NVIDIA limits requests per minute.
 
 ## AI keys
 
@@ -143,7 +222,7 @@ Cloud. Not usable at all: GitHub Models (closed in July 2026) and Kaggle (no AI 
      wanted role in full ("Marketing Data Scientist", "Data Scientist Finance"): the AI decides those.
 - **AI analysis**: starts with the scan. Each website's offers go through the filters and to the AI as soon as the website
   is read, while the next websites are read; the CV match follows once every offer is analysed. The analysis confirms the
-  type, place and date, scores relevance, and matches each relevant offer with your CVs. No offer is dropped on one
+  type, place and date, scores relevance, and matches each relevant offer with ONE of your CVs: the one in the offer's language whose words the offer uses most, chosen without the AI, so a match costs one AI call however many CVs you upload. On the offer's card you can compare it with another CV (one more call). No offer is dropped on one
   failure: an unusable answer or an error sends the offer back to the queue, to be read again after the others; when
   every model is at its limit, the offers wait in the queue (up to 30 minutes) for the first model to be free again.
   The AI reads each offer without its boilerplate: the company presentation (often written twice), labels, values,
@@ -239,6 +318,67 @@ button texts) is sent, never your details or a password, and the answer is saved
   create the account in your own browser with the password shown in Settings). SAP SuccessFactors makes the account
   with the first application you send.
 - A screen is needed: on a server or in Docker the button is off ("Open the offer" still works).
+
+## Tracked CVs (page "CVs", and the card of each offer)
+
+Each application can get its own PDF, built from your LaTeX CVs. Its QR code and portfolio links point to
+`https://<portfolio>/?ref=<tag>`. The portfolio already keeps `?ref=` as the visit's **link tag**, next to the traffic
+source (LinkedIn, Google…), in its sheet and in the visit email. So the tag tells you which company opened your portfolio,
+for which offer, from which CV.
+
+- **Library.** Any folder with `<design>/source/preamble.tex` and `body_<ROLE>_<LANG>.tex` files, in the format of
+  `build.sh` (default: the folder that contains the app). It is read again on every use: a CV added or removed there
+  appears or disappears at once. The QR address is read from each preamble's `\qrcode{...}`.
+- **Choice of CV.** The role whose CV shares the most distinctive words with the offer (words in the title count 3×;
+  words that every CV contains count little), in the offer's language when that CV exists. A role named by the AI's best
+  match among uploaded CVs wins. You can change the choice on the card.
+- **Tag.** The company, then the role, then 4 random characters, e.g. `societe-generale-data-k3f9`: only `[a-z0-9-]`,
+  at most 40 characters, which is what the portfolio keeps. The page "CVs" lists every tag with its company, offer and CV.
+- **Adapting to the offer (AI, optional).** The profile sentence and the bullets can be rewritten with the offer's
+  words and priorities. A rewrite is kept only if:
+  - it has the same numbers;
+  - it names no tool, company or standard that this bullet did not already name;
+  - it uses no new LaTeX command;
+  - it is no longer than the original.
+
+  Otherwise the CV's own wording stays. Every change is listed under the CV (before → after). The CV text goes only to
+  the AI providers you allowed (step 2).
+- **Build.** `pdflatex` without shell escape, in a temporary folder. The line spacing that fits each CV on one page is
+  remembered in `data/cv_fit.json` (by source hash), so a CV compiles once (about 2 s) instead of trying every spacing.
+  An adapted CV starts from its CV's spacing. If it does not fit on one page, the original wording is used.
+- **Applying.** "Fill" attaches the offer's tracked CV, and makes one first if the offer has none (on by default, page
+  "CVs"). PDFs are kept in `data/tracked_cvs/<tag>/`, and their records are kept between sessions.
+
+### Who opened the portfolio
+The portfolio's visit sheet (Google Sheet, "link tag" column) records the tag of the CV whose QR code or link was
+opened. On the CVs page, **Visits** takes that sheet downloaded as CSV (File › Download › CSV): each CV made shows
+"Portfolio opened 2× · 27 Dec · Paris, <network>" (and "contact ✓" when the visitor sent the contact form or copied the
+email), and the offer's card shows a green "Portfolio opened" chip. Read on this computer only; no AI call. Visits
+without a tag (LinkedIn, Google) are ignored.
+
+Each tracked CV has one tag and two ways in: the QR code prints `?ref=<tag>.qr` (a phone scanned it: the CV was
+printed or shown on another screen), and every link of the PDF (the portfolio link in the header, the QR code when
+clicked, its caption, "More projects") carries `?ref=<tag>.pdf`. Both are counted under the tag: "3× (1 scan + 2
+clicks)", and a follow-up reads "Portfolio opened 3× · QR scanned". CVs made before 24 Dec 2026 have the bare tag.
+
+## What to do next (`jobfinder/followup.py`)
+
+- **Follow up today** (Applications page; a "N follow-ups due" link on Search and Results). An application still
+  "applied" comes back when the company opened your portfolio from the CV sent to it (after your last follow-up), or
+  after 7 days without an answer (the "After 7 days" button changes it, 3 to 30). The CV sent is the offer's tracked CV
+  (same offer), else a tracked CV made for the same company (an application added by hand). **Email** opens a short,
+  polite follow-up in your mail program, in the offer's language. It uses only what the app knows: the job, the company,
+  the day you applied and your name. It never mentions the portfolio visit. You add the address and send it.
+  **Done** writes "followed up 24 Dec" in the application's note and hides it for 7 days, or until the next visit. The
+  table gets a "Portfolio opened" column once a CV sent was opened. No AI.
+- **Today's best** (Results, Relevant view): the 3 offers to apply to first, by one score. Relevance counts 45%. CV
+  match counts 35% (the relevance stands in when the offer was not compared). Freshness counts 20%: full today, none
+  after 14 days. Offers applied to or closed are left out. One click opens the offer's card. No AI.
+- **Interview prep** (offer card, "Interview prep" › **Prepare**): one AI call, only on click. It gives the likely
+  questions and, for each, the lines of the CV sent with the offer that answer it. Every quote is checked against the
+  CV's text, and a quote that is not there is dropped. A question with nothing in the CV says so, so you prepare it
+  honestly. The prep is kept for each offer (the 50 latest). It is also shown on the Applications page once the
+  application's status is "interview". It needs the same AI consent as the CV adaptation.
 
 ## Safety
 

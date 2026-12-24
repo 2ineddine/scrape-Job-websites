@@ -497,12 +497,20 @@ def classify_location(loc, country_hint=None, remote_hint=None, applicant_countr
 
 
 # --------------------------------------------------------------------------- title analysis
+@lru_cache(maxsize=65536)
 def _clean(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[-_/.,:;()\[\]|–—·]", " ", norm(s))).strip()
 
 
 def _kw(k: str, t: str) -> bool:  # whole-word match, tolerant to plurals
-    return bool(k) and re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?:s|es|x)?(?![a-z0-9])", t) is not None
+    return bool(k) and k in t and _word(k).search(t) is not None  # (a word absent from the text never needs its pattern)
+
+
+@lru_cache(maxsize=None)
+def _word(k: str) -> re.Pattern:
+    """Compiled once per keyword: the profile's 300 keywords and the topic terms are more patterns than Python's own
+    cache keeps (512), so each offer compiled them all again - 59 ms per title, 24 Dec 2026."""
+    return re.compile(r"(?<![a-z0-9])" + re.escape(k) + r"(?:s|es|x)?(?![a-z0-9])")
 
 
 # ---- 1. cleaning: what is not part of the title itself

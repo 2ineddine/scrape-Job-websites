@@ -7,6 +7,7 @@ import itertools
 import queue
 import re
 import threading
+import weakref
 import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +25,7 @@ from .dates import date_decision, range_start, refine_job_date, refine_raw_date
 from .store import (RECENT_HOURS, Job, MarketOffer, SeenOffer, SessionLocal, SiteMemory, Source, cv_key, keep_recent_offers,
                     get_setting, lock_scan, profile_key, restore_recent_offers, scan_ended, scan_record, scan_started,
                     scan_todo, set_setting, unlock_scan)
-from .web import AccessError, Fetcher, html_to_text, norm, normalize_url
+from .web import AccessError, Fetcher, Stopped, html_to_text, norm, normalize_url
 
 
 # --------------------------------------------------------------------------- persistence / filters
@@ -398,6 +399,8 @@ def read_outcome(s, url, status, found, listed, st):
     a website read to the end may have shown no offer at all."""
     if status != "completed":
         return "", ""
+    if getattr(st, "closed", ""):  # holidays / maintenance, the site's own words: neither a failure nor 'no offer'
+        return "temporarily_closed", st.closed
     whole = not st.stopped_by_date  # a list left early because of the dates is not comparable with a total
     outcome = ("offers_found" if found else "nothing_in_range" if listed
                else "no_openings" if st.no_openings else "no_offers_detected")  # no_openings: the website says it has none
@@ -431,6 +434,8 @@ def health_note(s, src, preset):
         mem = SiteMemory(url=src.url, usual=0)
         s.add(mem)
     status, listed, before, note = src.status, src.listed or 0, mem.last_status or "", ""
+    if STOPPED_NOTE in (getattr(src, "last_error", "") or ""):
+        return getattr(src, "health", "") or ""  # cut by Stop: says nothing about the website, and stays out of its memory
     when = f"{mem.last_scan:%Y-%m-%d}" if mem.last_scan else "before"
     if before == "completed" and status in ("blocked", "failed"):
         note = f"read on {when} ({mem.last_listed} offers on its lists), now {status}"
@@ -476,11 +481,16 @@ def _todo_blocked(why, respect_robots):
             "job platform (SmartRecruiters, Teamtailor, Welcome Kit...), or ask the website to allow your connection")
 
 
+STOPPED_NOTE = "stopped with the Stop button"
+
+
 def site_problem(src, scan_finished=True, respect_robots=True):
     """A website that did not work at the last scan, in the user's words: (problem, why, what to do), or None when it was
     read normally (with or without offers in the date range)."""
     why = re.sub(r"^\s*access_restricted:\s*", "", src.last_error or "").strip()
     st_ = src.status or ""
+    if st_ in ("failed", "partially_completed") and why.startswith(STOPPED_NOTE):  # cut by the user: left to read
+        return ("Not reached", why, "Resume the scan") if scan_finished else None
     if st_ == "blocked" and _ON_INDEED in why.lower():  # the company was searched all the same: covered, not broken
         return ("Blocked, checked on Indeed", why, "Nothing to do: its own site refuses automated reading, so its offers "
                 "were searched on Indeed instead, and it had none new for you; its site is tried again at the next scan")
@@ -491,6 +501,10 @@ def site_problem(src, scan_finished=True, respect_robots=True):
             new = re.search(r"possible new address: (\S+)", why)
             return "Page not found", why, (f"Replace the address with {new[1]}" if new else
                                            "The page no longer exists: find the company's career page and replace the address")
+        if re.search(r"HTTPS certificate", why):
+            return "Not reachable", why, ("The company's own certificate is out of date or wrong (a browser warns too): the app "
+                                          "never reads a website it cannot verify. Read again at the next scan; if it lasts, "
+                                          "use the company's job board address (Workday, SmartRecruiters...) instead")
         if re.search(r"source_unreachable|Timeout|resolved|certificate", why, re.I):
             return "Not reachable", why, ("The website did not answer (it was tried twice): check the address in a browser. "
                                           "It is read again at the next scan")
@@ -570,6 +584,9 @@ def scan_source(sid, cfg, fetcher, prog, t0):
             asked = 0.0
         site_limit *= min(3.0, max(1.0, asked / max(float(cfg.get("delay") or 1.0), 0.1)))
         st.deadline = t_site + site_limit  # also stops job-page opening inside a list page
+        _track(st)  # the Stop button ends its reading at the next page or keyword (stop_now)
+        if prog.cancel.is_set():
+            st.deadline = 1.0
         try:
             for pg in crawl_source(fetcher, src.url, cfg, known, st):
                 pages += 1
@@ -632,6 +649,8 @@ def scan_source(sid, cfg, fetcher, prog, t0):
                 if time.time() - t_site > site_limit:  # one website never holds a whole run
                     status, err = "partially_completed", "time limit for this website reached"
                     break
+        except Stopped:
+            status, err = "partially_completed", STOPPED_NOTE
         except AccessError as e:
             status, err = "blocked", str(e)
             LOG.warning("%s | %s", label, err)
@@ -639,6 +658,8 @@ def scan_source(sid, cfg, fetcher, prog, t0):
             # nothing read at all (its job platform down, the fallbacks found nothing): failed, so it is read again
             status, err = ("failed" if pages == 0 or not (found or listed) else "partially_completed"), str(e)
             LOG.warning("%s | failed: %s", label, err)
+        if prog.cancel.is_set() and status in ("failed", "partially_completed"):
+            err = STOPPED_NOTE  # (a reading cut by Stop says nothing about the website)
         if status == "completed" and st.truncated:
             status, err = "partially_completed", "max pages limit reached"
         elif status == "completed" and st.details_capped:
@@ -691,16 +712,48 @@ def workday_sites(s, source_ids) -> set:
     return out
 
 
+# the websites being read now: Stop (prog.cancel) moves each one's deadline to the past, so the loops inside a reading
+# (job pages of a list page, the boards' keywords, Hellowork's pages) end at their next step, not at the website's end.
+# Measured 24 Dec 2026: the scan ended 2 min 47 s after Stop, the readings going on until their own deadline
+_LIVE: list = []  # weak references (a ScanState is a dataclass: compared by value, so not hashable for a WeakSet)
+_LIVE_LOCK = threading.Lock()
+
+
+def _track(st):
+    with _LIVE_LOCK:
+        _LIVE[:] = [r for r in _LIVE if r() is not None]
+        _LIVE.append(weakref.ref(st))
+
+
+def stop_now(cancel: threading.Event):
+    """Waits for the Stop button, then ends every reading in progress at its next step (a background thread)."""
+    cancel.wait()
+    with _LIVE_LOCK:
+        live = [r() for r in _LIVE]
+    for st in live:
+        if st is not None:
+            st.deadline = 1.0
+
+
 def slowest_first(s, source_ids) -> list:
     """The order the websites are read in: the slowest at their last reading first, the ones never timed next (as long as
     the middle one), the quick ones last. The reading ends when its last website ends: on 27 Nov 2026 Hellowork's keyword
     searches and Novartis (17 min each) started late and ended the reading 17 min after the others; started first, they
     run beside all the others."""
+    from .boards import JOBSPY_URL, LI_ACCOUNT_URL
+    from .config import HW_KEYWORDS_URL
     urls = {x.id: x.url for x in s.query(Source.id, Source.url).filter(Source.id.in_(list(source_ids)))}
     secs = {m.url: m.last_secs for m in s.query(SiteMemory.url, SiteMemory.last_secs).filter(SiteMemory.last_secs > 0)}
     known = sorted(secs.values())
     middle = known[len(known) // 2] if known else 0
-    return sorted(source_ids, key=lambda i: -secs.get(urls.get(i, ""), middle))  # stable: the given order otherwise
+    # the built-in keyword searches never timed (a fresh database) go first: each searches every keyword (Hellowork's
+    # took 28 min on 24 Dec 2026) and, started last, they alone decided when the scan ended
+    builtin = {HW_KEYWORDS_URL, JOBSPY_URL, LI_ACCOUNT_URL}
+
+    def secs_of(i):
+        u = urls.get(i, "")
+        return secs[u] if u in secs else float("inf") if u in builtin else middle
+    return sorted(source_ids, key=lambda i: -secs_of(i))  # stable: the given order otherwise
 
 
 def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
@@ -710,6 +763,7 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
     resume: an unfinished scan (store.unfinished_scan); source_ids are then its websites still to read, and the offers its
     other websites gave that the AI has not analysed yet are analysed first."""
     cfg = {**run_config(cfg), "_profile": profile}  # the crawler uses the profile to open relevant / doubtful jobs first
+    cfg["_cancel"] = prog.cancel  # every request and pause of the readers ends at Stop (web.Stopped)
     cfg["_gate"] = make_gate(cfg)  # date_decision for the chosen range: True inside | False outside | None unknown
     with SessionLocal() as s:  # the job platforms found from the companies' names at earlier scans: read first
         cfg["_reader_hints"] = dict(get_setting(s, "reader_hints", {}))
@@ -717,6 +771,7 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         cfg["_usual"] = {normalize_url(m.url): m.usual for m in s.query(SiteMemory).filter(SiteMemory.usual > 0)}
     prog.reset()
     prog.cancel.clear()
+    threading.Thread(target=stop_now, args=(prog.cancel,), name="stop-now", daemon=True).start()
     lock_scan()
     prog.set(running=True, started=datetime.now(), sources_total=len(source_ids), task="crawling")
     t0 = time.time()
@@ -752,6 +807,8 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
                 merged_at[0] = time.time()
             for k, v in st.items():
                 prog.inc(k, v)
+            # offers kept from the last 24 h come back with their analysis here: the 'Relevant' tile counts them at once
+            prog.set(relevant=s.query(Job).filter(Job.status == "relevant").count())
             if then:
                 q = s.query(Job).filter(Job.status.in_(["candidate", "review"]), Job.relevance_score.is_(None))
                 if sids is not None:
@@ -792,6 +849,8 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         filters.submit(hand_over_safe, [sid])
 
     def explain_dead(sid):  # the page is gone: the website's home page may link its new address
+        if prog.cancel.is_set():
+            return
         try:
             with SessionLocal() as s:
                 src = s.get(Source, sid)
@@ -846,7 +905,7 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
             with SessionLocal() as s:
                 for src in s.query(Source).filter(Source.id.in_(source_ids)):
                     src.health = health_note(s, src, cfg["date_preset"])
-                    if src.id in took and src.status != "partially_completed":  # (a reading cut short says nothing)
+                    if src.id in took and src.status != "partially_completed" and STOPPED_NOTE not in (src.last_error or ""):
                         s.flush()
                         mem = s.get(SiteMemory, src.url)
                         if mem is not None:
@@ -855,7 +914,8 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         except Exception as e:  # pragma: no cover - the notes never stop the last filters
             prog.say(f"website notes not saved: {e}")
         prog.set(task="filtering")
-        filters.shutdown(wait=True)
+        # stopped: the websites waiting for their filters are filtered together, at once, by the last hand-over
+        filters.shutdown(wait=True, cancel_futures=prog.cancel.is_set())
         hand_over(None)  # every offer still waiting, and the duplicates of every website merged
     except Exception as e:  # never crash silently
         prog.say(f"FATAL {e}")
@@ -893,4 +953,4 @@ def run_scan(source_ids, cfg, profile, prog: Progress, then=None, resume=None):
         except Exception as e:  # pragma: no cover - the record never fails a scan
             LOG.warning("scan state not saved: %s", e)
         unlock_scan()
-        prog.set(running=False, finished=datetime.now(), task="done")
+        prog.set(running=False, finished=datetime.now(), task="stopped" if prog.cancel.is_set() else "done")

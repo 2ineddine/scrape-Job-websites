@@ -42,7 +42,9 @@ def test_the_window_gets_the_offer_s_title_letter_and_the_user_s_answers():
     src = (ROOT / "app.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
-    assert '"position"' in fns["_apply_job"] and '"letter_path": _apply_letter_pdf(uid)' in fns["_apply_job"]
+    assert '"position"' in fns["_apply_job"] and '"letter_path": _letter_for_form(uid)' in fns["_apply_job"]
+    # 24 Dec 2026: the letter made already, else written only when a form shows a letter field (apply.attach_letter)
+    assert "_apply_letter_pdf(uid)" in fns["_letter_for_form"] and "tried[\"r\"] = _make_letter_pdf(uid)" in fns["_letter_for_form"]  # tried once per fill
     for key in ("salary_expectation", "availability", "english_level", "current_position"):
         assert f'ap["{key}"]' in src, key
 
@@ -55,7 +57,7 @@ def test_each_offer_row_has_a_read_link_and_a_fill_link():
     tree = ast.parse(src)
     fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
     assert 'f"/results?fill={j.uid}"' in fns["_rows"]
-    assert '"description", display_text="read"' in fns["page_results"] and '"apply", display_text="fill"' in fns["page_results"]
+    assert '"Description", display_text="read"' in fns["page_results"] and '"Apply", display_text="fill"' in fns["page_results"]
     assert 'st.query_params.get("fill")' in fns["page_results"] and "autostart=True" in fns["page_results"]
     assert "autofilled_" in fns["_apply_controls"] and "_start_fill(s, j, target)" in fns["_apply_controls"]
 
@@ -106,7 +108,11 @@ def test_an_offer_asked_while_another_fills_is_queued_and_the_page_is_never_bloc
     src = (ROOT / "app.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
-    assert "prepare=lambda: _prepare_letter(uid)" in fns["_start_fill"]
+    # 24 Dec 2026: the background step makes the offer's CV and its short message at the same time (_prepare_application);
+    # the click builds nothing (_apply_job only looks the CV up)
+    assert "prepare=lambda: _prepare_application(uid)" in fns["_start_fill"]
+    assert "_make_tracked, uid" in fns["_prepare_application"] and "_prepare_letter, uid" in fns["_prepare_application"]
+    assert "make_tracked_cv" not in fns["_apply_cv"] and "make_tracked_cv" not in fns["_apply_job"]
     assert "_apply_letter(" not in fns["_start_fill"] and "st.spinner" not in fns["_start_fill"]
     assert "_apply_letter(s, j)" in fns["_prepare_letter"] and "SessionLocal()" in fns["_prepare_letter"]
     assert "apply_letter_{" not in src  # the message is kept by the window, never in one page's session
@@ -129,3 +135,56 @@ def test_settings_have_the_ai_modes_and_an_api_keys_section():
     assert 'type="password"' in fns["settings_keys"]
     from jobfinder.config import CONFIG_DEFAULT
     assert CONFIG_DEFAULT["ai_mode"] == "free" and CONFIG_DEFAULT["auto_models"] and CONFIG_DEFAULT["paid_models"] == []
+
+
+def test_the_screens_stay_minimal():
+    """The user's request (24 Dec 2026): a minimalist, precise app; a page is its title and its controls. No page
+    subtitle; a tooltip or a fixed caption says what it must in 8 words at most (the explanations are in
+    docs/HOW-IT-WORKS.md, 'Screen reference')."""
+    import re
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+
+    def texts(node):  # the fixed words of a string, an f-string ('x' per value) or a choice between strings
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, ast.JoinedStr):
+            return ["".join(v.value if isinstance(v, ast.Constant) else "x" for v in node.values)]
+        if isinstance(node, ast.IfExp):
+            return texts(node.body) + texts(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            return [x for v in node.values for x in texts(v)]
+        return []
+
+    def words(s):  # an icon (:material/...:) and `code` are not words
+        return re.findall(r"[^\W\d_][\w'’.-]*", re.sub(r":material/\w+:|`[^`]*`", "", s))
+
+    long = []
+    for n in ast.walk(ast.parse(src)):
+        if not isinstance(n, ast.Call):
+            continue
+        name = getattr(n.func, "attr", getattr(n.func, "id", ""))
+        if name == "shell":  # the title only
+            assert len(n.args) == 1 and not n.keywords, ast.get_source_segment(src, n)
+        for k in n.keywords:
+            if k.arg == "help":
+                long += [x for x in texts(k.value) if len(words(x)) > 8]
+        if name == "caption" and n.args:
+            long += [x for x in texts(n.args[0]) if len(words(x)) > 8]
+    assert not long, long
+
+
+def test_the_statistics_page_compares_two_stored_runs_and_deletes_them():
+    """24 Dec 2026 (the user's request): every computation is stored; the page compares two runs (the latest and the
+    previous one of its kind by default) with cards, insights computed without AI, skills, role families, new companies
+    and websites; the history deletes the selected runs, or all of them after a confirmation."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    want = ("page_stats", "_stats_pickers", "_stats_history")
+    fns = {n.name: ast.get_source_segment(src, n) for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name in want}
+    page, pick, hist = (fns[k] for k in want)
+    assert "market.runs(s)" in page and "market.insights(a, b, consecutive)" in page and "market.metrics(" in page
+    assert "market.family_trend(same)" in page and "market.new_companies(" in page and "market.stopped_sites(" in page
+    assert "market.default_pair(hist)" in pick and '"From"' in pick and '"To"' in pick and 'kind="manual"' in src
+    assert 'selection_mode="multi-row"' in hist and "market.delete_runs(s, chosen)" in hist
+    assert 'popover("Delete all"' in hist and "market.delete_all_runs(s)" in hist
+    assert "stats_hist_n=n + 1" in hist  # a new table after a deletion: no selection left on other rows
+    assert "help=" not in page + pick + hist  # titles and numbers, no explanations

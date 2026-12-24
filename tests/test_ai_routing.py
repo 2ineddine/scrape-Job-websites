@@ -334,3 +334,201 @@ def test_paid_models_first_with_the_free_tiers_as_backup_and_free_tiers_by_defau
     llm.model_chain(base, keys)  # back to the free mode: no model is put first any more
     assert llm.level(("anthropic", "claude-sonnet-5-5", "anthropic")) > llm.WEAK_LEVEL
     assert llm.model_chain({**base, "auto_models": False, "ai_mode": "paid_first"}, keys) == [("ollama", "llama3.1", "ollama")]
+
+
+def test_one_local_model_keeps_the_caller_s_deadline_and_is_not_asked_twice(monkeypatch):
+    """Measured 24 Dec 2026 with the local Ollama model only (no automatic switching): a card's AI call asked for a 60-90 s
+    deadline, but each request waited 90 s and was sent again, so the abandoned retry kept the model busy for 3 more
+    minutes and the next request (the letter after the CV) timed out too. Now: the caller's deadline, once, and a clear
+    reason."""
+    import pytest
+    import requests
+
+    from jobfinder import llm
+    seen = []
+
+    def post(url, headers=None, json=None, timeout=None):
+        seen.append(timeout)
+        raise requests.ReadTimeout("read timed out")
+    monkeypatch.setattr(llm.requests, "post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    cfg = {"auto_models": False, "model": {"provider": "ollama", "model": "ministral-3:3b"},
+           "providers": {"ollama": {"base_url": "http://localhost:11434"}}, "_timeout": 40}
+    with pytest.raises(llm.AIError) as e:
+        llm.chat("ollama", "ministral-3:3b", "sys", "user", cfg)
+    assert seen == [40] and str(e.value) == "No answer from the AI within 40 s (timeout): the model is too slow or busy"
+    assert llm._DOWN.search(str(e.value))  # with automatic switching: that model paused, the next one asked
+    seen.clear()
+    with pytest.raises(llm.AIError):  # no deadline (a scan in the background): as before, 90 s and one more try
+        llm.chat("ollama", "ministral-3:3b", "sys", "user", {k: v for k, v in cfg.items() if k != "_timeout"})
+    assert seen == [90, 90]
+
+
+def test_gemini_3_answers_with_little_thinking_and_a_model_that_refuses_the_setting_is_asked_as_before(monkeypatch):
+    """Measured 24 Dec 2026 with the user's free keys: Gemini 3.6 Flash, first in the ladder, spent 1064 thinking tokens
+    and 22 s on one offer analysis (median 18 s over 39 offers of a scan; Groq 2 s, NVIDIA 6 s); with thinkingLevel 'low'
+    9 s and the same verdict. A model that refuses the setting (HTTP 400) is asked again without it, once, and from then
+    on without it; models before Gemini 3 never receive it; a refusal for another reason is not sent twice."""
+    import pytest
+
+    from jobfinder import llm
+    sent = []
+
+    class R:
+        def __init__(self, status, text):
+            self.status_code, self.text, self.headers = status, text, {}
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"a": 1}'}]}}], "usageMetadata": {}}
+
+    def post(url, headers=None, json=None, timeout=None):
+        sent.append((url.rsplit("/", 1)[-1], json["generationConfig"].get("thinkingConfig")))
+        if "refuses" in url and json["generationConfig"].get("thinkingConfig"):
+            return R(400, '{"error": {"message": "Thinking level is not supported for this model."}}')
+        if "bad" in url:
+            return R(400, '{"error": {"message": "Invalid JSON payload"}}')
+        return R(200, "")
+    monkeypatch.setattr(llm.requests, "post", post)
+    monkeypatch.setattr(llm, "_THINK_REFUSED", set())
+    cfg = {"auto_models": True, "providers": {"gemini": {"base_url": "https://g.example/v1beta"}}}
+    keys = {"gemini": "k"}
+    assert llm.chat("gemini", "gemini-3.6-flash", "s", "u", cfg, keys)[0] == '{"a": 1}'
+    assert sent == [("gemini-3.6-flash:generateContent", {"thinkingLevel": "low"})]
+    sent.clear()
+    llm.chat("gemini", "gemini-2.5-flash", "s", "u", cfg, keys)
+    assert sent == [("gemini-2.5-flash:generateContent", None)]
+    sent.clear()
+    assert llm.chat("gemini", "gemini-3-refuses", "s", "u", cfg, keys)[0] == '{"a": 1}'
+    assert sent == [("gemini-3-refuses:generateContent", {"thinkingLevel": "low"}), ("gemini-3-refuses:generateContent", None)]
+    sent.clear()
+    llm.chat("gemini", "gemini-3-refuses", "s", "u", cfg, keys)
+    assert sent == [("gemini-3-refuses:generateContent", None)]  # remembered: one request
+    sent.clear()
+    with pytest.raises(llm.AIError):
+        llm.chat("gemini", "gemini-3-bad", "s", "u", cfg, keys)
+    assert len(sent) == 1
+
+
+def test_a_per_minute_limit_of_gemini_is_not_called_a_daily_quota():
+    """Every Gemini refusal says 'You exceeded your current quota', per minute too: the activity log said 'Daily quota of
+    this model used up' for limits that passed within the minute (24 Dec 2026). Only a per-day limit says so now."""
+    from unittest.mock import patch
+
+    import pytest
+
+    from jobfinder import llm
+
+    def refusal(quota_id, delay):
+        class R:
+            status_code, headers = 429, {}
+            text = ('{"error": {"code": 429, "message": "You exceeded your current quota, please check your plan and '
+                    f'billing details.", "details": [{{"quotaId": "{quota_id}"}}, {{"retryDelay": "{delay}s"}}]}}}}')
+        return R()
+    with patch.object(llm.requests, "post", return_value=refusal("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", 40)), \
+            pytest.raises(llm.QuotaExhausted) as e:
+        llm._post("https://g.example/x", {}, {}, max_wait=5)
+    assert str(e.value).startswith("Rate limit of this model used up")
+    with patch.object(llm.requests, "post", return_value=refusal("GenerateRequestsPerDayPerProjectPerModel-FreeTier", 50000)), \
+            pytest.raises(llm.QuotaExhausted) as e:
+        llm._post("https://g.example/x", {}, {}, max_wait=5)
+    assert str(e.value).startswith("Daily quota of this model used up")
+
+
+def test_a_request_the_user_waits_for_is_raced_to_the_next_model_when_the_first_is_slow(monkeypatch):
+    """Live check with the user's free keys, 24 Dec 2026: 'CV + letter' took 103 s. Gemini 3.6 Flash gave no answer to the
+    letter within 60 s, nor to the adapted CV within 90 s; Groq then wrote each in 2 s. A request the user waits for
+    (cfg['_timeout']) still unanswered after RACE_AFTER seconds now also goes to the next good model of another provider;
+    the first good answer is used and cached, the slow model is set aside once it times out. A scan's requests (no
+    '_timeout') are never raced."""
+    from jobfinder import llm
+    slow = {}
+
+    def answers(prov, model, slot):
+        if (prov, model, slot) in slow:
+            time.sleep(slow[(prov, model, slot)][0])
+            if slow[(prov, model, slot)][1]:
+                raise slow[(prov, model, slot)][1]
+        return '{"ok": true}'
+    llm_, A, s, cfg, keys, calls = _ladder(monkeypatch, {})
+    monkeypatch.setattr(llm, "chat", lambda prov, model, system, user, cfg, keys=None: (
+        calls.append((prov, model, keys[prov])) or answers(prov, model, keys[prov]), 1, 1))
+    monkeypatch.setattr(llm, "RACE_AFTER", 0.3)
+    merged = []
+    s.merge = merged.append
+    card = {**cfg, "_timeout": 60}
+    slow[("gemini", "gemini-3.6-flash", "g1")] = (1.5, llm.AIError("No answer from the AI within 60 s (timeout): busy"))
+    t = time.time()
+    assert llm.call_json("letter", A, card, s, keys).ok
+    took = time.time() - t
+    assert 0.3 <= took < 1.2 and calls == [("gemini", "gemini-3.6-flash", "g1"), ("groq", "openai/gpt-oss-120b", "q")]
+    assert llm.last_step() == ("groq", "openai/gpt-oss-120b", "groq") and len(merged) == 1  # its answer cached
+    time.sleep(1.5)  # the slow request ends alone, times out: that model is set aside under all its keys, its place freed
+    assert llm._EXHAUSTED[("gemini", "gemini-3.6-flash", "gemini#2")] > time.time() + 500
+    assert llm._HEALTH[("gemini", "gemini-3.6-flash", "gemini")]["busy"] == 0
+    calls.clear()
+    assert llm.call_json("letter 2", A, card, s, keys).ok
+    assert calls == [("gemini", "gemini-3.5-flash", "g1")]  # the next card does not wait on the slow model again
+
+    # a quick answer: no second request
+    monkeypatch.setattr(llm, "_EXHAUSTED", {})
+    slow.clear()
+    calls.clear()
+    llm.call_json("letter 3", A, card, s, keys)
+    assert calls == [("gemini", "gemini-3.6-flash", "g1")]
+
+    # the helper refused at once (its per-minute limit): the next helper; a scan's request is never raced
+    slow[("gemini", "gemini-3.6-flash", "g1")] = (0.8, None)
+    slow[("groq", "openai/gpt-oss-120b", "q")] = (0, llm.QuotaExhausted("Rate limit of this model used up"))
+    calls.clear()
+    llm.call_json("letter 4", A, card, s, keys)
+    assert calls[:2] == [("gemini", "gemini-3.6-flash", "g1"), ("groq", "openai/gpt-oss-120b", "q")]
+    assert len(calls) == 3 and calls[2][0] == "openrouter" and llm.last_step()[0] == "openrouter"
+    monkeypatch.setattr(llm, "_EXHAUSTED", {})
+    time.sleep(1)
+    calls.clear()
+    llm.call_json("scan offer", A, cfg, s, keys)
+    assert calls == [("gemini", "gemini-3.6-flash", "g1")]
+
+
+def test_daily_quotas_known_used_up_are_not_asked_again_after_a_restart(monkeypatch):
+    """Live check, 24 Dec 2026: after the app restarted, one 'CV + letter' sent 20 requests to the 10 Gemini keys whose
+    daily quota was used up (each refused at once), because what was learned lived in memory only. The quota record
+    keeps when each quota frees up: read once per launch, with the caller's session."""
+    from jobfinder import llm
+    llm_, A, s, cfg, keys, calls = _ladder(monkeypatch, {})
+    now = time.time()
+    record = {"gemini|gemini-3.6-flash": {"until": now + 5 * 3600}, "gemini#2|gemini-3.6-flash": {"until": now - 10},
+              "groq|openai/gpt-oss-120b": {"calls": 3}}
+    s.get = lambda model, key: type("Row", (), {"value": record})() if key == llm.QUOTA_KEY else None
+    monkeypatch.setattr(llm, "_QUOTAS_READ", threading.Event())
+    assert llm.call_json("x", A, cfg, s, keys).ok
+    assert calls == [("gemini", "gemini-3.6-flash", "g2")]  # g1's quota frees up in 5 hours: not asked
+    assert llm._EXHAUSTED[("gemini", "gemini-3.6-flash", "gemini")] == now + 5 * 3600
+    record["gemini#2|gemini-3.6-flash"] = {"until": now + 3600}  # read once per launch only
+    calls.clear()
+    llm.call_json("y", A, cfg, s, keys)
+    assert calls == [("gemini", "gemini-3.6-flash", "g2")]
+
+
+def test_a_model_that_cannot_shape_the_answer_on_two_keys_is_not_asked_on_its_other_keys(monkeypatch):
+    """Live check, 24 Dec 2026: Groq's gpt-oss-120b refused the same letter as invalid JSON on its 5 keys (2.5 s each)
+    before NVIDIA wrote it. Two refusals of one model in a request: its other keys are skipped for that request."""
+    from jobfinder import llm
+    bad = llm.MalformedOutput("the model could not produce valid JSON for this offer")
+    llm_, A, s, cfg, keys, calls = _ladder(monkeypatch, {})
+    keys.update({"groq#2": "q2", "groq#3": "q3"})
+    for slot in ("g1", "g2"):
+        for m in ("gemini-3.6-flash", "gemini-3.5-flash"):
+            llm._EXHAUSTED[("gemini", m, "gemini" if slot == "g1" else "gemini#2")] = time.time() + 3600
+    answers = {("groq", "openai/gpt-oss-120b", k): bad for k in ("q", "q2", "q3")}
+
+    def chat(prov, model, system, user, cfg, keys=None):
+        calls.append((prov, model, keys[prov]))
+        if calls[-1] in answers:
+            raise answers[calls[-1]]
+        return '{"ok": true}', 1, 1
+    monkeypatch.setattr(llm, "chat", chat)
+    assert llm.call_json("letter", A, cfg, s, keys).ok
+    groq = [c for c in calls if c[:2] == ("groq", "openai/gpt-oss-120b")]
+    assert groq == [("groq", "openai/gpt-oss-120b", "q"), ("groq", "openai/gpt-oss-120b", "q2")]  # never q3
+    assert calls[-1][:2] != ("groq", "openai/gpt-oss-120b")  # the next model answered

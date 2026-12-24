@@ -23,7 +23,8 @@ from .dates import _UPDATE_WORDS, _dayfirst, parse_date, text_publication_date
 from .config import HW_KEYWORDS_URL, utcnow
 from .boards import JOBSPY_URL, LI_ACCOUNT_URL, company_name, crawl_company_on_indeed, crawl_jobspy, crawl_linkedin_account
 from .urlclean import JOB_BOARDS, is_job_board
-from .web import PARSER, SCAN_BROWSERS, UA, AccessError, RobotsRefused, browser_guard, check_url, norm, normalize_url, syntactic_ok
+from .web import (PARSER, SCAN_BROWSERS, UA, AccessError, Closed, RobotsRefused, browser_guard, check_url, closed_notice,
+                  norm, normalize_url, syntactic_ok)
 
 # job platforms: their offer links count on a company's page whatever their address. Every platform the app reads must be
 # here: Inserm's page lists its 152 offers on its Softy board, and without 'softy.pro' the app kept none (17 Nov 2026)
@@ -153,8 +154,8 @@ def render_js(f, url, cfg):
         from playwright.sync_api import sync_playwright
     except ImportError:
         return None, []
-    if not check_url(url)[0] or not f.robots_ok(url):
-        return None, []
+    if (cfg.get("_cancel") is not None and cfg["_cancel"].is_set()) or not check_url(url)[0] or not f.robots_ok(url):
+        return None, []  # (stopped: a browser is never opened after Stop)
     found = []
 
     def grab(resp):
@@ -198,6 +199,8 @@ def render_js(f, url, cfg):
             limit, clicks, pages, still, last = int(cfg.get("_more_clicks", 8)), True, [], 0, None
             controls = "button, a, [role=button], [role=link], input[type=button], input[type=submit]"
             for _ in range(limit):
+                if cfg.get("_cancel") is not None and cfg["_cancel"].is_set():
+                    break  # Stop: the offers already shown are kept
                 btn = pg.locator(controls).filter(has_text=_MORE_CONTROL)
                 try:
                     if clicks and btn.count() and btn.first.is_visible():
@@ -558,6 +561,22 @@ def no_site(soup) -> str:
     return text if len(text) < 200 and _NO_SITE.fullmatch(text) else ""
 
 
+# job platforms whose companies each have their own address on the platform's name ('arturia.recruitee.com')
+_PLATFORM_HOMES = ("recruitee.com", "teamtailor.com", "welcomekit.co", "breezy.hr", "workable.com", "personio.de",
+                   "personio.com", "softy.pro", "taleez.com", "talentview.io")
+
+
+def left_platform(url, final) -> str:
+    """A company's own address on a job platform that now leads to the platform's home page: the company left that
+    platform (Arturia and Livestorm, 24 Dec 2026: 'arturia.recruitee.com' -> recruitee.com, read as a page without offers).
+    -> the reason, or ''."""
+    src, dst = (urlparse(url).hostname or "").lower(), (urlparse(final or "").hostname or "").lower()
+    base = next((b for b in _PLATFORM_HOMES if src.endswith("." + b)), "")
+    if base and dst in (base, "www." + base) and src not in (base, "www." + base):
+        return f"no career site for {src} any more: it leads to {dst}, the job platform's own home page"
+    return ""
+
+
 def taken_over(soup) -> str:
     """What the page shows instead of a company's site ('an online casino or betting site'), or ''. A page whose title or
     headings speak of jobs is a career page, whatever the company's trade (a betting company's 'Careers' page)."""
@@ -578,6 +597,20 @@ def _error_page(soup) -> bool:
     # then 'moved' to one of its own offers)
     head = next((h for h in soup.find_all("h1") if h.get_text(strip=True)), None) or soup.title
     return bool(head) and is_boilerplate_title(head.get_text(" ", strip=True)) and len(soup.get_text(" ", strip=True)) < 4000
+
+
+_HOME_PATH = re.compile(r"/?(?:[a-z]{2}(?:[-_][a-z]{2})?/?)?(?:home|homepage|accueil|index\.\w+)?/?", re.I)
+
+
+def sent_home(url, final) -> bool:
+    """A career page whose address now leads to the website's home page: the page is gone, said without an error (LIP6, 24
+    Dec 2026: '/recherche/emplois.php' -> '/', read as a page without offers). Its new address is looked for like a dead
+    page's."""
+    a, b = urlparse(url or ""), urlparse(final if isinstance(final, str) else "")
+    if not b.hostname or (a.hostname or "").removeprefix("www.") != b.hostname.removeprefix("www."):
+        return False
+    return (bool(a.path.strip("/")) and not _HOME_PATH.fullmatch(a.path or "/")
+            and _HOME_PATH.fullmatch(b.path or "/") is not None and not b.query)
 
 
 def _parent_list(url):
@@ -642,6 +675,21 @@ def _real_links(jobs, links):
     return jobs
 
 
+def closed_page(html, url, soup=None):
+    """web.closed_notice for a page read with status 200, parsed only when it may be a holding page: almost no link, or a
+    '/maintenance' address (a job list is never parsed twice)."""
+    if soup is None:
+        soup = BeautifulSoup(html or "", PARSER)
+    if len(soup.find_all("a", href=True)) > 15 and not re.search(r"/(?:maintenance|page-d-attente|closed?)(?:[/.]|$)",
+                                                                 urlparse(url or "").path, re.I):
+        return None
+    return closed_notice(html, url)
+
+
+def _same_site(a, b) -> bool:
+    return (urlparse(a or "").hostname or "").removeprefix("www.") == (urlparse(b or "").hostname or "").removeprefix("www.")
+
+
 def crawl_generic(f, url, cfg, known, st):
     seen_pages, seen_links, page_url, n, details, guessed_next, rendered = set(), set(known), url, 0, 0, False, False
     posts = {}  # next pages sent as a form (POST), by their address
@@ -669,7 +717,10 @@ def crawl_generic(f, url, cfg, known, st):
                     # career site): the page's links are read against the address it is at, as a browser does
                     page_url = final
                     seen_pages.add(normalize_url(final))
-                dead = n == 1 and _error_page(soup)
+                shut = n == 1 and closed_page(r.text, final if isinstance(final, str) else page_url, soup)
+                if shut:
+                    raise Closed(*shut, url=url)
+                dead = n == 1 and (_error_page(soup) or sent_home(url, final))
             except ConnectionError as e:
                 if not (n == 1 and re.search(r"HTTP 40[49]|HTTP 410", str(e))):
                     raise
@@ -770,7 +821,7 @@ def crawl_generic(f, url, cfg, known, st):
                 # Used only when no offer is found at all
                 st.taken_over = taken_over(soup)        # or the address now shows another business (its domain was sold)
                 st.out_of_service = out_of_service(soup)  # or the website is out of service for now
-                st.no_site = no_site(soup)              # or the job platform has no career site at this address
+                st.no_site = no_site(soup) or left_platform(url, page_url)  # or the job platform has no career site here
             if jobs and links:
                 jobs = _real_links(jobs, links)
                 if (len(links) >= max(5, 2 * len(jobs)) and all(j.get("provenance") == "network-json" for j in jobs)
@@ -1084,20 +1135,34 @@ def detect_platform(f, url, st=None):
     if found:
         return found
     try:
-        html = f.get(url).text
-    except AccessError:
+        r = f.get(url)
+        html = r.text
+    except (AccessError, Closed):
         raise
     except Exception:
         return "generic", url  # the generic crawler reports the error itself
-    found = detect_from_page(f, url, html)
+    # an address that redirects is read where it leads, as a browser does: its platform, and its links against that address
+    # (Parrot, 24 Dec 2026: parrot.com/en/jobs -> parrot.recruitee.com, whose '/nos-offres' was asked of parrot.com: 404,
+    # and the website was read as having no offer)
+    final = getattr(r, "url", None)
+    base = final if isinstance(final, str) and final.startswith("http") else url
+    shut = closed_page(html, base)
+    if shut:  # closed for a while (Amundi, Crédit Agricole, 24 Dec 2026): no platform searched, no job board guessed
+        raise Closed(*shut, url=url)
+    if normalize_url(base) != normalize_url(url) and not is_job_board(url):
+        found = detect_from_url(base)
+        if found:
+            f.note(f"the address leads to {base[:100]}: read with its {found[0]} reader")
+            return found
+    found = detect_from_page(f, base, html)
     if st is not None:
         soup = BeautifulSoup(html, PARSER)
         st.announced = announced_total(soup)
-        st.page_titles = _page_titles(soup, url) if found else []
+        st.page_titles = _page_titles(soup, base) if found else []
     if is_job_board(url):  # its page names the platforms of the employers it lists: only Talentsoft can be its own
         return found if found and found[0] == "talentsoft" else ("generic", url)
     if not found:  # the job list page one link away names the platform (and every board: mirakl.com)
-        hop = detect_one_hop(f, url, html)
+        hop = detect_one_hop(f, base, html)
         if hop:
             f.note(f"platform found on the job list page {hop[1][:80]}")
             found = hop[0]
@@ -1672,6 +1737,19 @@ def crawl_source(f, url, cfg, known, st):
         for pg in _crawl_source(f, url, cfg, known, st):
             seen += len(pg.jobs) + pg.out + pg.seen
             yield pg
+    except Closed as shut:
+        # the website's own page says it is closed for a while (holidays, maintenance, 24 Dec 2026: Amundi, Crédit Agricole
+        # until 4 Jan 2027, ENS Paris-Saclay's labs' HTTP 503): 'temporarily closed until ...', completed, never failed nor
+        # 'no offer found'. Its job platform's maintenance (another server) stays a failure, read again at the second try
+        if seen or not _same_site(shut.url, url):
+            raise
+        day = datetime.strptime(shut.until, "%Y-%m-%d") if shut.until else None
+        st.closed, st.closed_until = (f"temporarily closed until {day.day} {day:%B %Y}" if day else "temporarily closed"
+                                      ) + f" ('{shut.notice[:160]}')", shut.until
+        st.no_openings = st.no_openings or st.closed  # its outcome: 'no_openings' (no offer now, said by the website)
+        st.platform = f"{(st.platform or 'generic').split(' (')[0]} (temporarily closed{' until ' + shut.until if day else ''})"
+        f.note(f"the website is {st.closed}: not a failure, read again at the next scan")
+        return
     except AccessError as blocked:
         # the company's own site refuses the app (never got around): its offers are searched on Indeed by its name (when
         # the boards' search is on); where those offers send their applicants shows the company's real job platform: read
@@ -1884,9 +1962,17 @@ def _crawl_source(f, url, cfg, known, st):
             f.note(f"the website announces {st.announced} offers, {found} found on its page: trying its sitemap")
             st.more_pages = True
         if st.more_pages:
-            for pg in crawl_sitemap(f, url, cfg, set(known) | got, st):
-                found += len(pg.jobs)
-                yield pg
+            try:
+                for pg in crawl_sitemap(f, url, cfg, set(known) | got, st):
+                    found += len(pg.jobs)
+                    yield pg
+            except AccessError as e:
+                # its sitemap refuses the app after its page gave offers (Carrefour, 24 Dec 2026: 4 offers in range on its
+                # page, then HTTP 403 on its sitemap, and the whole website was 'blocked'): partly read, its offers kept
+                if not found:
+                    raise
+                f.note(f"its sitemap refused the app ({str(e)[:80]}): the {found} offers read on its page are kept")
+                yield Page(url, url, [], error=f"pagination_failed: its sitemap refused the app ({str(e)[:120]})")
         if found == 0 and "+board-page" not in st.platform:
             # the company's career page shows no offer but links its page on a job board the app reads (Synchrone, 26 Nov
             # 2026: 'hellowork.com/fr-fr/entreprises/synchrone-100336.html'): that page is read

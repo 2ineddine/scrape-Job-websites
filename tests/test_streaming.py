@@ -605,6 +605,18 @@ def test_the_slowest_websites_are_read_first_and_each_reading_is_timed_for_the_n
         s.commit()
         ids = {x.url: x.id for x in s.query(store.Source)}
         assert scan.slowest_first(s, list(ids.values())) == [ids[f"https://site{k}.fr/careers"] for k in (4, 3, 1, 2, 6, 5, 0)]
+        # 24 Dec 2026: a built-in keyword search never timed (fresh database) is read first, before the slowest website
+        from jobfinder.config import HW_KEYWORDS_URL
+        s.add(store.Source(url=HW_KEYWORDS_URL, label="Hellowork (your keywords)"))
+        s.commit()
+        hw = s.query(store.Source).filter_by(url=HW_KEYWORDS_URL).one().id
+        assert scan.slowest_first(s, list(ids.values()) + [hw])[0] == hw
+        s.add(store.SiteMemory(url=HW_KEYWORDS_URL, last_secs=950))  # timed once: its own time decides
+        s.commit()
+        assert scan.slowest_first(s, list(ids.values()) + [hw])[:2] == [ids["https://site4.fr/careers"], hw]
+        s.query(store.Source).filter_by(id=hw).delete()
+        s.query(store.SiteMemory).filter_by(url=HW_KEYWORDS_URL).delete()
+        s.commit()
     seen = []
 
     def fake_source(sid, cfg, fetcher, prog, t0):
@@ -687,3 +699,22 @@ def test_a_scan_stopped_by_every_ai_quota_resumes_by_itself_when_the_first_one_f
     fns = {n.name: ast.get_source_segment(src, n) for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}
     assert "st.fragment(run_every=60)(_auto_resume)(left)" in fns["unfinished_box"]
     assert 'time.time() >= left["resume_at"]' in fns["_auto_resume"] and "start_scan(resume=still)" in fns["_auto_resume"]
+
+
+def test_stop_ends_every_reading_in_progress_at_its_next_step():
+    """24 Dec 2026: the scan ended 2 min 47 s after Stop, each reading going on to its own deadline. Stop now moves the
+    deadline of every reading in progress to the past (the loops inside a reading check it at each step)."""
+    import threading
+    import time as _t
+    from jobfinder.adapters import ScanState
+    a, b = ScanState(), ScanState()
+    a.deadline = b.deadline = _t.time() + 600
+    scan._track(a)
+    scan._track(b)
+    cancel = threading.Event()
+    th = threading.Thread(target=scan.stop_now, args=(cancel,), daemon=True)
+    th.start()
+    assert a.deadline > _t.time()  # not before Stop
+    cancel.set()
+    th.join(2)
+    assert not th.is_alive() and a.deadline == b.deadline == 1.0 and _t.time() > a.deadline

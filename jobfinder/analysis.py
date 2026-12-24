@@ -153,6 +153,11 @@ def _ai_date(res, cands, text):
     return None, False
 
 
+# a title asking for years of experience or a team to lead (EN / FR)
+_SENIOR = re.compile(r"(?<!\w)(senior|sr\.?|lead|principal|staff|head\s+of|director|directeur|directrice|chef\s+de\s+(?:projet|"
+                     r"service|groupe|équipe|equipe)|confirmée?|expérimentée?|experimentee?|expert|architecte?)(?!\w)", re.I)
+
+
 def analyze_job(s, job: Job, profile, cfg, keys=None, second=False):
     """AI reads the job text: publication date, location, role type and relevance in ONE call.
     Evidence is verified against the text; anything unproven stays in 'To check'.
@@ -239,6 +244,12 @@ def analyze_job(s, job: Job, profile, cfg, keys=None, second=False):
         flags.append("AI_says_not_relevant_but_the_title_matches_your_profile")
     if res.needs_review:
         flags.append("relevance_needs_review")
+    # 24 Dec 2026 (live test with the free models): a 'Senior / Lead / Principal' role scored 85-95 for a 2026 graduate,
+    # and an offer with an empty description scored 90. Both go to 'To check', said why, never dropped
+    if _SENIOR.search(job.title or "") and not re.search(r"senior|lead|confirm", profile.get("seniority_note") or "", re.I):
+        flags.append("senior_role")
+    if len(_ws(full)) < 200:
+        flags.append("description_too_short")
     job.relevance_score, job.relevance_json = res.relevance_score, res.model_dump()
     job.review_flags = ",".join(flags)
     # an offer without a publication date is still returned: that alone does not send it to 'To check' (it keeps the flag,
@@ -379,7 +390,9 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
         if ckey is None or (cap and len(matching) >= cap):
             return False
         with SessionLocal() as c:
-            rows = c.query(Job.id, Job.extra).filter(Job.status == "relevant", Job.match_score.is_(None)).limit(60).all()
+            rows = [(i, ex) for i, ex, st_, fl in c.query(Job.id, Job.extra, Job.status, Job.review_flags)
+                    .filter(Job.status.in_(["relevant", "review"]), Job.match_score.is_(None)).limit(200)
+                    if _to_match(st_, fl)][:60]
         with lock:
             busy = len(state["matching_now"])
             jid = next((i for i, ex in rows if i not in matching and ((ex or {}).get("ai_level", 0) < WEAK_LEVEL
@@ -536,6 +549,15 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
             if pause > 0:
                 time.sleep(min(pause, 1.0))
                 continue
+            # a long board feed never leaves the queue empty (24 Dec 2026, live: 876 JobSpy offers, 1 offer matched with the
+            # CV in 9 min): every EARLY_EVERY seconds one worker matches a relevant offer anyway, so the CV match column
+            # fills during the scan; the same requests as at the end, only sooner
+            with lock:
+                due = not feed.closed.is_set() and time.time() - state.get("last_early", 0.0) > EARLY_EVERY
+                if due:
+                    state["last_early"] = time.time()
+            if due and early_match():
+                continue
             with lock:  # taking an offer and counting it active at once: the workers end only when nothing can come
                 item = feed.get()
                 if item is None and feed.closed.is_set() and state["active"] == 0:
@@ -564,14 +586,15 @@ def _pipeline(cfg, profile, keys, prog, rend, feed=None):
     for th in threads:
         th.join()
     _say_models(prog, t0)
+    prog.set(relevant=relevant())  # offers kept from the last 24 h come back analysed: counted even with nothing to analyse
     if stop.is_set() or prog.cancel.is_set():
         return
     with SessionLocal() as s:  # the same offer read on two websites while both were being read: shown once
         n = merge_duplicates(s, cfg)
     if n:
         prog.inc("dups_merged", n)
-        prog.set(relevant=relevant())
     _match_cvs(cfg, keys, prog, workers)
+    prog.set(relevant=relevant())  # the CV match may have excluded offers below the minimum match
 
 
 def _say_models(prog, t0):
@@ -597,17 +620,29 @@ def _cv_ready(cfg):
     return ckey
 
 
+EARLY_EVERY = 15  # seconds between two CV matches started while offers still wait to be analysed
+
+
+# 'To check' only for these doubts, the AI having found the offer relevant: matched with the CV like a relevant offer
+# (its score is what the user needs to decide), never excluded by it
+_MATCH_ANYWAY = {"senior_role", "description_too_short", "publication_date_unknown"}
+
+
+def _to_match(status, flags) -> bool:
+    return status == "relevant" or (status == "review" and set(filter(None, (flags or "").split(","))) <= _MATCH_ANYWAY)
+
+
 def _match_one(jid, cfg, keys, ckey):
     """One relevant offer matched with the CVs. -> True when done, None when it is no longer to match."""
     with SessionLocal() as ws:
         j = ws.get(Job, jid)
-        if j is None or j.status != "relevant" or j.match_score is not None:
+        if j is None or not _to_match(j.status, j.review_flags) or j.match_score is not None:
             return None
         try:
             match_job(ws, j, cfg, keys)
             if j.match_score is not None:  # the CVs it was matched with: the next scans reuse it only for these
                 j.extra = {**(j.extra or {}), "cv_key": ckey}
-                if j.match_score < cfg.get("min_match", 0):
+                if j.match_score < cfg.get("min_match", 0) and j.status == "relevant":
                     j.status, j.reason = "excluded", f"CV match {j.match_score:.0f} is below your minimum ({cfg['min_match']})"
                 ws.commit()
         except Exception:
@@ -618,8 +653,8 @@ def _match_one(jid, cfg, keys, ckey):
 
 def _match_cvs(cfg, keys, prog, workers):
     with SessionLocal() as s:
-        order = [j.id for j in s.query(Job).filter(Job.status == "relevant", Job.match_score.is_(None))
-                 .limit(int(cfg.get("max_ai_jobs_per_run") or 0) or None)]
+        order = [j.id for j in s.query(Job).filter(Job.status.in_(["relevant", "review"]), Job.match_score.is_(None))
+                 if _to_match(j.status, j.review_flags)][:int(cfg.get("max_ai_jobs_per_run") or 0) or None]
         titles = {j.id: j.title or "" for j in s.query(Job).filter(Job.id.in_(order))}
         has_cv = bool([c for c in s.query(CVDocument).filter_by(enabled=True) if c.status == "ok"])
         ckey = cv_key(s) if order and has_cv else ""

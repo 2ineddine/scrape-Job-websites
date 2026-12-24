@@ -1317,6 +1317,29 @@ def test_the_cv_file_name_the_recruiter_sees():
     assert cv_filename(form_values({"first_name": "Zineddine", "last_name": "Bouhadjira"})) == "CV_Zineddine_Bouhadjira.pdf"
 
 
+def test_the_offer_s_tracked_cv_keeps_its_headline_name_in_the_form(tmp_path):
+    """24 Dec 2026: the tracked CV 'CV_Zineddine_Bouhadjira_Ingenieur_Vision_par_Ordinateur.pdf' reached the form as
+    'CV_Zineddine_Bouhadjira.pdf'; an uploaded CV (stored under its fingerprint) still gets the clean name."""
+    from jobfinder.apply import attach_cv, cv_filename
+    got = []
+
+    class Field:
+        def set_input_files(self, f, timeout=0):
+            got.append(f["name"])
+
+    class Frame:
+        def locator(self, sel):
+            return Field()
+    scans = [(Frame(), {"files": [{"id": "1", "label": "CV (PDF) *"}]})]
+    tracked = tmp_path / "CV_Zineddine_Bouhadjira_Ingenieur_Vision_par_Ordinateur.pdf"
+    stored = tmp_path / "3f9a1c.pdf"
+    for p in (tracked, stored):
+        p.write_bytes(b"%PDF-1.4")
+    me = cv_filename(form_values({"first_name": "Zineddine", "last_name": "Bouhadjira"}))
+    assert attach_cv(scans, str(tracked), name=me) == 1 and attach_cv(scans, str(stored), name=me) == 1
+    assert got == [tracked.name, "CV_Zineddine_Bouhadjira.pdf"]
+
+
 def test_a_password_the_website_refuses_is_said_and_can_be_replaced(tmp_path, window):
     from jobfinder.apply import account, load_accounts, set_account, site_of
     url = _pages(tmp_path, offer="""<html><body><h1>Connexion</h1><div class=error>Le login et le mot de passe n'ont pas été

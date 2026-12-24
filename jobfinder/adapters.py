@@ -89,6 +89,10 @@ class ScanState:
     taken_over: str = ""  # what the address shows instead of the company's site ('an online casino': its domain was sold)
     out_of_service: str = ""  # the website's own words for its outage ('Notre site rencontre un problème technique')
     no_site: str = ""  # the job platform's own words: no career site at this address (a page not found, said with 200)
+    # the website says it is closed for a while (holidays, maintenance; web.Closed): 'temporarily closed until 4 January 2027
+    # (<its words>)', and that last day closed (ISO, '' when it does not say). Not a failure, not 'no offer': read next scan
+    closed: str = ""
+    closed_until: str = ""
     indeed_checked: str = ""  # a blocked website's company searched on Indeed, which answered with none of its offers to add
     # the job platform found from the company's name that gave its offers (Sia Partners, Valtech, Quobly: their own page
     # shows none): remembered, read first at the next scans; board_failed: the remembered one gave nothing (forgotten)
@@ -352,13 +356,16 @@ def _pick(n, keys) -> str:
     return ""
 
 
-def _pick_date(n):
-    """-> (date, confidence, source, text): the first date key that really parses (an 'N/A' value does not block the next key)."""
+def _pick_date(n, now=None):
+    """-> (date, confidence, source, text): the first date key that really parses (an 'N/A' value does not block the next key).
+    A date more than 2 days ahead is never a publication: a start date (SCAI, 24 Dec 2026: 'start_date' 2027-02-01 taken for
+    the publication of 7 of its 8 offers), the next key is tried."""
+    soon = (now or utcnow()) + timedelta(days=2)
     for k in _DATE:
         if k in n:
             txt = _flat(n[k])
             d, c = parse_date(txt) if txt else (None, 0.0)
-            if d is not None:
+            if d is not None and d.replace(tzinfo=None) <= soon:
                 return d, min(c, 0.6) if k in _DATE_WEAK else c, f"network JSON {k}", txt
     return NO_DATE
 
@@ -408,14 +415,16 @@ def _as_job(o, base):
         return None
     url, jid = _pick(n, _URL), _pick(n, _ID)
     dd = _pick_date(n)
+    # a date of the item, even one that is no publication (a start date ahead), still shows the item is an offer
+    dated = bool(dd[0]) or any(k in n and parse_date(_flat(n[k]))[0] for k in _DATE)
     loc = ", ".join(dict.fromkeys(x for x in (_flat(n[k]) for k in _LOC if k in n) if x))
     if url:
         url = _abs_url(url, base)
         jobish = is_job_path(urlparse(url).path) or re.search(r"\d{4,}|[0-9a-f]{8}-[0-9a-f]{4}", url)
-        if not (jobish or loc or dd[0]) or not syntactic_ok(url):
+        if not (jobish or loc or dated) or not syntactic_ok(url):
             url = ""
     if not url:
-        if not (jid and (loc or dd[0])):
+        if not (jid and (loc or dated)):
             return None  # menus, facets, articles: not a job
         b = base.split("#")[0]
         url = f"{b}{'&' if '?' in b else '?'}jbid={jid}"
@@ -931,6 +940,8 @@ def crawl_greenhouse(f, token, cfg, known, st):
 def _greenhouse_board(f, token, cfg, known, st):
     r = f.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true")
     jobs = []
+    if getattr(r, "status_code", 200) == 200 and r.json().get("jobs") == []:
+        st.no_openings = "its Greenhouse job board lists no offer now"
     for j in r.json().get("jobs", []):
         fp = j.get("first_published")
         jobs.append(_raw(j.get("title", ""), j.get("absolute_url", ""), employer=token,
@@ -964,6 +975,8 @@ def crawl_lever(f, company, cfg, known, st):
     for _ in range(cfg["max_pages"]):
         r = f.get(f"{api}/v0/postings/{board}?mode=json&skip={skip}&limit={limit}")
         data = r.json()
+        if skip == 0 and getattr(r, "status_code", 200) == 200 and data == []:
+            st.no_openings = "its Lever job board lists no offer now"
         jobs = []
         for j in data:
             cat = j.get("categories", {}) or {}
@@ -994,11 +1007,66 @@ def crawl_ashby(f, name, cfg, known, st):
                          remote_hint=j.get("isRemote") or None, country_hint=addr.get("addressCountry"),
                          department=j.get("department", ""), conf=0.9, provenance="ashby-api",
                          employment_type=j.get("employmentType", ""), **_date(j.get("publishedAt"), "ashby publishedAt")))
+    if not jobs and getattr(r, "status_code", 200) == 200 and isinstance(r.json().get("jobs"), list):
+        st.no_openings = "its Ashby job board lists no offer now"  # (Gladia, 24 Dec 2026): not an unreadable page
     yield Page("api", r.url, jobs, total=1, ordered=False)
 
 
+_RECRUITEE_PROPS = re.compile(r'data-props="([^"]*)"')
+
+
+def recruitee_page_offers(html):
+    """The offers a Recruitee career site writes in its own page (the data its page script starts from), or None when the
+    page holds no such data."""
+    for m in _RECRUITEE_PROPS.finditer(html or ""):
+        try:
+            data = json.loads(unescape(m[1]))
+        except ValueError:
+            continue
+        app = data.get("appConfig") if isinstance(data, dict) else None
+        if isinstance(app, dict) and isinstance(app.get("offers"), list):
+            return app["offers"]
+    return None
+
+
+def _recruitee_from_page(f, origin):
+    """Its public API switched off ('Public API disabled', HTTP 403: Parrot's career site, 24 Dec 2026): the same offers are
+    read from its career page, without their publication date (the page does not give it). -> (response, jobs) | None."""
+    r = f.get(f"{origin}/")
+    offers = recruitee_page_offers(r.text)
+    if offers is None:
+        return None
+    jobs = []
+    for o in offers:
+        if not isinstance(o, dict) or (o.get("status") or "published") != "published" or not o.get("slug"):
+            continue
+        tr = o.get("translations") or {}
+        t = tr.get(o.get("primaryLangCode")) or next((x for x in tr.values() if isinstance(x, dict)), {})
+        title = (t.get("title") or t.get("sharingTitle") or "").strip()
+        if not title:
+            continue
+        jobs.append(_raw(title, f"{origin}/o/{o['slug']}",
+                         location=", ".join(x for x in (o.get("city"), t.get("state"), t.get("country")) if x),
+                         description=html_to_text((t.get("descriptionHtml") or "") + " " + (t.get("requirementsHtml") or "")),
+                         country_hint=o.get("countryCode"), remote_hint=o.get("remote") or None,
+                         employment_type=o.get("employmentType") or "", platform_id=str(o.get("id", "")), conf=0.8,
+                         provenance="recruitee-page"))
+    return r, jobs
+
+
 def crawl_recruitee(f, origin, cfg, known, st):
-    r = f.get(f"{origin}/api/offers/")
+    try:
+        r = f.get(f"{origin}/api/offers/")
+    except AccessError as refused:
+        try:
+            alt = _recruitee_from_page(f, origin)
+        except Exception:  # noqa: BLE001 - its page refused too: the API's own refusal is the reason
+            alt = None
+        if alt is None:
+            raise refused
+        f.note(f"Recruitee's public API is off for {origin}: its offers are read from its career page")
+        yield Page("page", alt[0].url, alt[1], total=1, ordered=False)
+        return
     jobs = []
     for j in r.json().get("offers", []):
         jobs.append(_raw(j.get("title", ""), j.get("careers_url") or f"{origin}/o/{j.get('slug', '')}",

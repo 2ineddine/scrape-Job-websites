@@ -158,3 +158,142 @@ def test_a_letter_becomes_a_pdf_for_everyone_without_latex_and_with_any_name(tmp
         assert "王小明" in text and "محمد" in text and "Paris, le 18 décembre 2026" in text, (no_latex, text[:200])
         for f in tmp_path.joinpath("letters").iterdir():
             f.unlink()
+
+
+def test_an_english_offer_gets_an_english_letter_and_message():
+    """Measured 24 Dec 2026: an English offer got the English CV but a French letter ('Écris une lettre ... en français',
+    'Objet :', 'le 24 décembre', 'Veuillez agréer'). The letter and the form's message follow the CV sent with them."""
+    from jobfinder.apply import form_message
+    prompts = []
+    monkey, rc = cv.call_json, cv.require_cv_consent
+    try:
+        cv.call_json = lambda user, schema, cfg, s, keys=None: prompts.append(user) or schema.model_validate(
+            {"subject": "Application – Data Scientist", "salutation": "Madame, Monsieur,",
+             "paragraphs": ["I am applying for the Data Scientist role in your credit risk team.",
+                            "At Orange I trained and evaluated deep learning models; I can start now."]})
+        cv.require_cv_consent = lambda cfg: None
+        job = SimpleNamespace(match_json={}, title="Data Scientist", employer="BNP Paribas", location_original="Paris",
+                              description="We are hiring", uid="u1", city="Paris", platform_job_id="R-7")
+        got = cv.generate_letter_content(None, job, SimpleNamespace(name="DATA_EN", text="CV"), {})
+        assert prompts[-1].startswith("Write a cover letter in professional English") and got.salutation == "Dear Hiring Manager,"
+        fr = cv.generate_letter_content(None, job, SimpleNamespace(name="ZBRESUMEDATAFR", text="CV"), {})
+        assert prompts[-1].startswith("Écris une lettre") and fr.salutation == "Madame, Monsieur,"
+    finally:
+        cv.call_json, cv.require_cv_consent = monkey, rc
+    me = {"name": "Jean Dupont", "city": "Paris",
+          "signoff": "Veuillez agréer, Madame, Monsieur, l'expression de mes salutations distinguées."}
+    en = cv.build_tex(me, job, cv.Letter(subject="Application", salutation="Madame, Monsieur,", paragraphs=got.paragraphs),
+                      datetime(2026, 12, 24))
+    assert "[english]{babel}" in en and "Subject: Application (ref. R-7)" in en and "Paris, 24 December 2026" in en
+    assert "Dear Hiring Manager," in en and "Yours sincerely," in en and "Hiring Team" in en
+    assert "Veuillez" not in en and "Objet" not in en and "décembre" not in en
+    page = cv.build_html(me, job, got, datetime(2026, 12, 24))
+    assert 'lang="en"' in page and "Subject: Application" in page and "Yours sincerely," in page
+    french = cv.build_tex(me, job, cv.Letter(subject="Candidature", paragraphs=["Votre offre m'intéresse pour la data.",
+                                                                                 "Je suis disponible dès maintenant."]),
+                          datetime(2026, 12, 24))
+    assert "[french]{babel}" in french and "Objet : Candidature (réf. R-7)" in french and "le 24 décembre 2026" in french
+    assert "Veuillez agréer" in french
+    mine = cv.build_tex({**me, "signoff": "Best regards,"}, job, got, datetime(2026, 12, 24))
+    assert "Best regards," in mine  # the user's own English closing is kept
+    msg = form_message({"name": "Jean Dupont"}, ["Your credit risk role matches my scoring work at Orange.",
+                                                 "I am available for an interview this week."])
+    assert msg.splitlines()[0] == "Dear Hiring Manager," and msg.splitlines()[-1] == "Kind regards, Jean Dupont"
+
+
+@pytest.mark.skipif(not shutil.which("pdflatex"), reason="no LaTeX on this computer")
+def test_a_double_click_never_makes_two_identical_letter_versions(tmp_path, monkeypatch):
+    """24 Dec 2026, a double click on 'CV + letter': the second letter came from the AI's cache, identical, and was
+    saved as version 2. Now the same letter gives back the latest version; a changed one is a new version."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from jobfinder import store
+    monkeypatch.setattr(cv, "DATA_DIR", tmp_path)
+    (tmp_path / "letters").mkdir()
+    engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
+    store.Base.metadata.create_all(engine)
+    job = SimpleNamespace(uid="u1", employer="Acme", city="Paris", platform_job_id="", title="Ingénieur IA")
+    letter = cv.Letter(subject="Candidature", paragraphs=["Votre offre m'intéresse.", "Je suis disponible."])
+    src = cv.build_tex({"name": "Jean Dupont"}, job, letter, datetime(2026, 12, 24))
+    with sessionmaker(bind=engine)() as s:
+        a = cv.save_letter(s, job, "DATA_FR", src, letter=letter)
+        b = cv.save_letter(s, job, "DATA_FR", src, letter=letter)
+        assert a.pdf_path and b.id == a.id and s.query(store.CoverLetter).count() == 1
+        c = cv.save_letter(s, job, "DATA_FR", src.replace("disponible", "disponible tout de suite"), "edited")
+        assert c.version == 2 and s.query(store.CoverLetter).count() == 2
+
+
+CV_TEXT = ("Ingénieur IA | LLM, agents & MLOps\nIngénieur IA freelance (Master Systèmes Intelligents, Sorbonne, 2026)\n"
+           "Fovix (fovix.fr) Paris\n- Entraînement, distillation et déploiement du détecteur YOLO26n (2,4 M de paramètres) "
+           "avec suivi BoT-SORT.\nOrange CDD août–sept. 2026 stage févr.–juil. 2026 Rennes\n- Export ONNX (FP16), Triton "
+           "Inference Server derrière une API FastAPI.\n- LangGraph applique 17 contrôles : 97,5 % de champs exacts.\n"
+           "Compétences : Python, PyTorch, Docker, Kubernetes, Azure, Prometheus, Grafana")
+
+
+def test_what_the_cv_does_not_say_is_found_in_a_letter():
+    """Live check with the user's free models, 24 Dec 2026: 'mes compétences en Azure (services IA, Data Lake)' copied
+    from the offer, 'several years of hands-on experience' for a 2026 graduate. Also checked: an employer, a number, a
+    freelance title the CV never gives. What the CV (or the offer, for names and numbers) says is never doubted."""
+    offer = "Groupe SIG France Ingénieur IA - MLOps Azure Data Lake, 200 collaborateurs"
+    bad = ["Mes compétences en Azure (services IA, Data Lake) et Snowflake me préparent à ce poste.",
+           "With several years of experience as a freelance data scientist, I reached 97.9 % accuracy at Capgemini."]
+    got = cv.unsupported_claims(bad, CV_TEXT, offer)
+    assert set(got) == {"data lake", "snowflake", "several years", "freelance data scientist", "97.9", "Capgemini"}
+    good = ["Ingénieur IA freelance chez Fovix, j'ai distillé YOLO26n (2.4 M de paramètres) et exporté le modèle en ONNX.",
+            "At Orange, a Triton Inference Server behind FastAPI; Docker, Kubernetes, Azure, Prometheus and Grafana; 97,5 %.",
+            "Votre groupe Groupe SIG France et ses 200 collaborateurs m'intéressent : rejoindre Groupe SIG France en 2026."]
+    assert cv.unsupported_claims(good, CV_TEXT, offer) == []
+
+
+def test_a_letter_that_invents_is_written_again_once_then_what_remains_is_taken_out(monkeypatch):
+    prompts, answers = [], [
+        {"subject": "Candidature", "paragraphs": ["Ingénieur IA freelance chez Fovix, j'ai déployé YOLO26n.",
+                                                  "Mes compétences en Data Lake et Snowflake vous seront utiles.",
+                                                  "Je suis disponible pour un entretien."]},
+        {"subject": "Candidature", "paragraphs": ["Ingénieur IA freelance chez Fovix, j'ai déployé YOLO26n.",
+                                                  "J'ai aussi travaillé sur Snowflake. J'ai exporté un modèle en ONNX.",
+                                                  "Je suis disponible pour un entretien."]}]
+    monkeypatch.setattr(cv, "call_json", lambda user, schema, cfg, s, keys=None: prompts.append(user) or
+                        schema.model_validate(answers[len(prompts) - 1]))
+    monkeypatch.setattr(cv, "require_cv_consent", lambda cfg: None)
+    job = SimpleNamespace(match_json={}, title="Ingénieur IA - MLOps", employer="Groupe SIG France", location_original="Paris",
+                          description="Azure, MLOps", uid="u1")
+    got = cv.generate_letter_content(None, job, SimpleNamespace(name="IA_FR", text=CV_TEXT), {})
+    assert len(prompts) == 2 and "ne contient pas : data lake; snowflake" in prompts[1]
+    assert got.paragraphs == ["Ingénieur IA freelance chez Fovix, j'ai déployé YOLO26n.", "J'ai exporté un modèle en ONNX.",
+                              "Je suis disponible pour un entretien."]  # still there after the second writing: taken out
+    assert "n'annonce jamais d'années d'expérience" in prompts[0]  # the rules are in the first request already
+    prompts.clear()
+    answers[:] = [{"subject": "Candidature", "paragraphs": ["Ingénieur IA freelance chez Fovix.", "Disponible dès maintenant."]}]
+    cv.generate_letter_content(None, job, SimpleNamespace(name="IA_FR", text=CV_TEXT), {})
+    assert len(prompts) == 1  # nothing to doubt: one request, as before
+
+
+def test_a_year_next_to_another_number_in_the_cv_is_still_found():
+    """Live check, 24 Dec 2026: 'Univ. Lyon 1 2021 – 2024' was read as the number '1 2021', so the letter's '2021' was
+    doubted and the letter written a second time for nothing."""
+    cv_text = "Licence EEA (Bac+3) Univ. Lyon 1 2021 – 2024\nMaster Sorbonne 2024 – 2026; 700 000 paramètres"
+    assert cv.unsupported_claims(["Depuis ma licence en 2021 à Lyon, puis mon master (2024-2026) : 700 000 paramètres."],
+                                 cv_text) == []
+
+
+def test_the_form_message_drops_a_sentence_the_cv_does_not_support(monkeypatch):
+    """24 Dec 2026 (live test): the short message pasted into a form tied a tool to a job the CV does not tie it to."""
+    from jobfinder import cv as cvm
+    from jobfinder.store import CVDocument, Job
+    cv = CVDocument(name="IA_EN", text="Freelance AI Engineer, Fovix: trained and deployed a YOLO detector; FastAPI API. "
+                                        "Orange internship: GAN for speech separation, PyTorch, Docker.", language="en")
+    job = Job(uid="j", title="Computer Vision Engineer", employer="Valeo", description="Computer vision, PyTorch, CDI Paris.",
+              match_json={})
+    lines = ["I trained and deployed a YOLO detector at Fovix, close to your computer vision needs.",
+             "I also built Kubernetes clusters with Terraform for 5 years.",
+             "I am available for an interview at your convenience."]
+    monkeypatch.setattr(cvm, "require_cv_consent", lambda cfg: None)
+    monkeypatch.setattr(cvm, "call_json", lambda *a, **k: cvm.ShortMessage(lines=lines))
+    got = cvm.generate_form_message(None, job, cv, {}, {})
+    assert got.lines == [lines[0], lines[2]]
+    monkeypatch.setattr(cvm, "call_json", lambda *a, **k: cvm.ShortMessage(lines=[lines[1]]))
+    import pytest
+    with pytest.raises(cvm.AIError):
+        cvm.generate_form_message(None, job, cv, {}, {})

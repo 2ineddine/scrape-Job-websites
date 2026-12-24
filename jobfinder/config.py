@@ -116,7 +116,7 @@ PROFILE_DEFAULT = {
     "exclude_titles": ["accountant", "comptable", "sales", "commercial", "recruiter", "recruteur", "marketing",
                        "juridique", "paie", "payroll", "customer success", "support client", "it support"],
     "offer_types": ["job"],  # job | internship | apprenticeship | phd_postdoc
-    "keywords_rev": 3,  # the defaults' keyword revision this profile has received (see upgrade_profile)
+    "keywords_rev": 4,  # the defaults' keyword revision this profile has received (see upgrade_profile)
 }
 # keywords added to the defaults after profiles were saved, by revision. A saved profile receives each revision once: the
 # user's own keywords stay, and a keyword the user deletes afterwards is not added back.
@@ -125,6 +125,9 @@ _KEYWORDS_ADDED = {2: ["mlops", "ml ops", "ml model", "ai model", "model deploym
                    3: None}  # 3: every keyword after 'deploiement de modeles' in PROFILE_DEFAULT (filled below)
 _kw = PROFILE_DEFAULT["keywords"]
 _KEYWORDS_ADDED[3] = _kw[_kw.index("deploiement de modeles") + 1:]
+# 4 (24 Dec 2026, the user's choice: robotics jobs, searched on the boards too, so few and strong)
+_KEYWORDS_ADDED[4] = ["robotique", "ingenieur robotique", "robotics engineer", "roboticien", "robotique mobile", "ros2"]
+_kw += [k for k in _KEYWORDS_ADDED[4] if k not in _kw]
 
 
 SETTINGS_REV = 3  # kept OUT of CONFIG_DEFAULT: saved settings are merged with the defaults before upgrade_config reads it

@@ -366,7 +366,7 @@ def test_workday_refusing_every_request_for_ten_minutes_is_left_alone_then_asked
     assert fetcher(lambda u: 200).get("https://other.example.fr/jobs").status_code == 200  # other websites go on
     now[0] += web.WORKDAY_GIVE_UP + 1  # 10 minutes later (the second tries): asked again, and it answers
     assert fetcher(lambda u: 200).get("https://f.wd5.myworkdayjobs.com/wday/cxs/f/x/jobs").status_code == 200
-    assert not web._REFUSED
+    assert not web._given_up("f.wd5.myworkdayjobs.com") and web._REFUSED["myworkdayjobs.com"][0] == 0  # no refusal since
 
 
 def test_a_secure_connection_cut_by_the_network_is_tried_again_and_a_bad_certificate_is_not(monkeypatch):
@@ -399,7 +399,7 @@ def test_a_secure_connection_cut_by_the_network_is_tried_again_and_a_bad_certifi
         fetcher(answers).get("https://expired.example/jobs")
         assert False, "a bad certificate was accepted"
     except ConnectionError as e:
-        assert "invalid HTTPS certificate" in str(e) and len(answers) == 1  # final at once: never tried again
+        assert "expired HTTPS certificate" in str(e) and len(answers) == 1  # final at once: never tried again
     try:
         fetcher([cut, cut, cut]).get("https://flaky.example/jobs")
         assert False

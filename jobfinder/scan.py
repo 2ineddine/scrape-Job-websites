@@ -393,6 +393,29 @@ class Progress:
         with self.lock:
             return dict(self.d), list(self.log)
 
+    def saved(self, stopped=False) -> dict:
+        """Its figures and activity log as JSON (times as text), shown again at the next launch (26 Dec 2026). stopped:
+        the app stopped during the scan, shown as a stopped scan."""
+        d, log = self.snap()
+        d = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in d.items()}
+        if stopped:
+            d.update(running=False, task="stopped", finished=d.get("finished") or datetime.now().isoformat())
+        return {"d": d, "log": log[-300:]}
+
+    def restore(self, saved: dict):
+        """A saved panel back (saved()); one saved while its scan ran (cut without a stop) is shown stopped."""
+        d = dict(saved.get("d") or {})
+        for k in ("started", "finished"):
+            try:
+                d[k] = datetime.fromisoformat(d[k]) if d.get(k) else None
+            except (TypeError, ValueError):
+                d[k] = None
+        if d.get("running"):
+            d.update(running=False, task="stopped", finished=d.get("finished") or d.get("started"))
+        with self.lock:
+            self.d.update({k: v for k, v in d.items() if k in self.d})
+        self.log.extend(saved.get("log") or [])
+
 
 def read_outcome(s, url, status, found, listed, st):
     """What a finished reading really gave, and a note when it looks incomplete. 'completed' only says that nothing failed:

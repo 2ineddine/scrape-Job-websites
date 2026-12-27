@@ -3769,7 +3769,7 @@ def start_app_browser(executable: str, url: str = "", profile_dir=PROFILE_DIR, p
         return True
     import subprocess
     Path(profile_dir).mkdir(parents=True, exist_ok=True)
-    subprocess.Popen([executable, f"--user-data-dir={profile_dir}", f"--remote-debugging-port={port}",
+    proc = subprocess.Popen([executable, f"--user-data-dir={profile_dir}", f"--remote-debugging-port={port}",
                       "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
                       "--start-maximized",
                       # an application filled in a tab the user left (the app's tab, the offer before it) keeps its
@@ -3777,11 +3777,59 @@ def start_app_browser(executable: str, url: str = "", profile_dir=PROFILE_DIR, p
                       "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                       "--disable-backgrounding-occluded-windows", *extra_args] + ([url] if url else []),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:  # the app's stop closes it (stop_app_browser)
+        (Path(profile_dir) / APP_BROWSER_PID).write_text(f"{proc.pid} {port}")
+    except OSError:
+        pass
     for _ in range(60):
         if _cdp_up(port):
             return True
         time.sleep(0.25)
     return False
+
+
+APP_BROWSER_PID = "jobfinder-app-browser.pid"  # in its profile folder: its process id and control port
+
+
+def stop_app_browser(profile_dir=PROFILE_DIR, grace: float = 5.0) -> bool:
+    """The app's browser closed with the app (the user's request, 26 Dec 2026: the app stopped, every process stops): the
+    one start_app_browser started, found by its process id and checked by its command line (a process id taken since by
+    another program is never touched), asked to close (SIGTERM: no 'restore pages' next time), killed after 'grace'
+    seconds. Linux only (/proc). -> True when it was running."""
+    import signal
+    f = Path(profile_dir) / APP_BROWSER_PID
+    try:
+        pid, port = (int(x) for x in f.read_text().split()[:2])
+    except (OSError, ValueError):
+        return False
+    f.unlink(missing_ok=True)
+
+    def running():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return stat[stat.rindex(")") + 2] != "Z"
+        except (OSError, ValueError, IndexError):
+            return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+    except OSError:
+        return False
+    if f"--remote-debugging-port={port}" not in cmdline or f"--user-data-dir={profile_dir}" not in cmdline \
+            or not running():
+        return False
+    try:
+        os.killpg(pid, signal.SIGTERM)  # its own session (start_new_session): the browser and its helpers
+    except OSError:
+        return False
+    end = time.time() + grace
+    while time.time() < end and running():
+        time.sleep(0.1)
+    if running():
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return True
 
 
 MIN_FREE_MB = int(os.environ.get("JOBFINDER_MIN_FREE_MB", "500"))  # below it, the next offer waits for memory

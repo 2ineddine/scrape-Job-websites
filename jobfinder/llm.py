@@ -194,11 +194,16 @@ _THINK_REFUSED: set = set()  # Gemini models that refused the 'thinkingLevel' se
 _LAST = threading.local()  # rate-limit headers of the last answer of this thread (Groq: requests left today)
 
 
+STOPPING = threading.Event()  # the app is stopping (jobfinder/shutdown.py): no AI request is sent any more
+
+
 def _post(url, headers, payload, timeout=90, retries=5, cap_key=None, max_wait=120, max_timeouts=2):
     delay, timeouts = 2, 0
     _LAST.headers, _LAST.limited = {}, False
     for i in range(retries + 1):
         wait = delay
+        if STOPPING.is_set():
+            raise AIError("the app is stopping")
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=timeout)
         except (requests.Timeout, requests.ConnectionError) as e:

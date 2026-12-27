@@ -116,7 +116,7 @@ def test_a_tracked_cv_is_built_with_its_tagged_qr_code(tmp_path, session, monkey
     assert cvlib.latest_for(session, "uid-1").id == rec.id
     assert '"CV-classic/DATA_FR"' in (tmp_path / "fit.json").read_text()  # the next build of this CV compiles once
     cvlib.delete_tracked(session, rec.id)
-    assert cvlib.latest_for(session, "uid-1") is None and not (tmp_path / "out" / rec.tag).exists()
+    assert cvlib.latest_for(session, "uid-1") is None and not (tmp_path / "lib" / "Tagged" / rec.tag).exists()
 
 
 def test_a_design_without_a_qr_code_address_is_refused(tmp_path, session):
@@ -182,7 +182,7 @@ def test_a_failed_adaptation_still_makes_the_cv(tmp_path, session, monkeypatch):
     monkeypatch.setattr(cvlib, "OUT_DIR", tmp_path / "out")
     _library(tmp_path / "lib")
     v = cvlib.designs(tmp_path / "lib")["CV-classic"][0]
-    monkeypatch.setattr(cvlib, "build_pdf", lambda v, out, link, url, body=None, qr_link="": out)
+    monkeypatch.setattr(cvlib, "build_pdf", lambda v, out, link, url, body=None, qr_link="": (out.write_bytes(b"%PDF"), out)[1])
 
     def broken(prompt, schema, system):
         raise RuntimeError("no consent")
@@ -200,6 +200,7 @@ def test_a_compile_error_in_the_adapted_version_falls_back_to_the_cv_s_own_wordi
         built.append(body is not None)
         if body is not None:
             raise RuntimeError("LaTeX error: Missing $ inserted")
+        out.write_bytes(b"%PDF")
         return out
     monkeypatch.setattr(cvlib, "build_pdf", build)
     monkeypatch.setattr(cvlib, "tailor_body", lambda *a: ("adapted", [{"before": "a", "after": "b"}]))
@@ -569,3 +570,168 @@ def test_the_forms_get_the_linkedin_address_of_the_cv_when_the_details_leave_it_
     assert cvlib.linkedin_url(tmp_path) == "https://fr.linkedin.com/in/jane-doe"
     assert cvlib.linkedin_url(tmp_path / "none", ["Jane · linkedin.com/in/jane-d · Paris"]) == "https://www.linkedin.com/in/jane-d"
     assert cvlib.linkedin_url(tmp_path / "none", ["no link here"]) == ""
+
+
+def test_a_custom_tag_keeps_the_user_s_words_and_the_characters_the_portfolio_keeps():
+    """The user's request (25 Dec 2026): a tag of their own on the QR code and the links (a job fair, a post...)."""
+    assert cvlib.clean_custom_tag("Forum VivaTech 2027 !") == "forum-vivatech-2027"
+    assert cvlib.clean_custom_tag("France Travail") == "france-travail"  # no word dropped, unlike a company's slug
+    assert cvlib.clean_custom_tag("salon.été") == "salon-ete"  # a '.' would read as a channel ('.qr', '.pdf')
+    assert len(cvlib.clean_custom_tag("x" * 80)) == cvlib.TAG_MAX
+    assert len(cvlib.tagged_url("https://me.example.io", "x" * cvlib.TAG_MAX, "pdf").split("ref=")[1]) <= 40
+    assert cvlib.clean_custom_tag("!!!") == ""
+
+
+def _fake_build(calls):
+    def build(v, out, link="", url="", body=None, qr_link=""):
+        calls.append((v.key, out.name, link, qr_link))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"%PDF-1.4 fake")
+        return out
+    return build
+
+
+def test_custom_tag_cvs_are_saved_in_the_cv_folder_and_listed_from_the_disk(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cvlib, "build_pdf", _fake_build(calls))
+    lib = tmp_path / "lib"
+    _library(lib)
+    vs = {v.key: v for v in cvlib.designs(lib)["CV-classic"]}
+    me = {"first_name": "Zineddine", "last_name": "Bouhadjira"}
+    meta = cvlib.make_custom_cvs([vs["DATA_EN"], vs["DATA_FR"]], "Forum VivaTech", "job fair", me, lib)
+    folder = lib / "Tagged" / "forum-vivatech"
+    assert meta["tag"] == "forum-vivatech" and (folder / "tag.json").is_file()
+    assert {c[2] for c in calls} == {"https://me.example.io/?ref=forum-vivatech.pdf"}  # a click in the PDF
+    assert {c[3] for c in calls} == {"https://me.example.io/?ref=forum-vivatech.qr"}  # a scan of the QR code
+    names = sorted(p.name for p in folder.glob("*.pdf"))  # both titles are 'Data Scientist': the language tells them apart
+    assert names == ["CV_Zineddine_Bouhadjira_Data_Scientist.pdf", "CV_Zineddine_Bouhadjira_Data_Scientist_FR.pdf"]
+    assert list(cvlib.designs(lib)) == ["CV-classic"]  # the Tagged folder is never taken for a design
+
+    again = cvlib.make_custom_cvs([vs["DATA_EN"], vs["VISION_EN"]], "forum-vivatech", "", me, lib)  # added to the tag
+    assert len(list(folder.glob("*.pdf"))) == 3 and again["made"] == ["VISION_EN"] and again["same"] == ["DATA_EN"]
+    assert len(calls) == 3  # DATA_EN unchanged: the same file, nothing compiled
+    cvlib.make_custom_cvs([vs["VISION_EN"]], "linkedin post", "", me, lib)
+    (lib / "Tagged" / "by-hand").mkdir()
+    (lib / "Tagged" / "by-hand" / "old.pdf").write_bytes(b"%PDF")  # a PDF put there by hand is listed too
+    import os
+    os.utime(lib / "Tagged" / "by-hand" / "old.pdf", (1_700_000_000, 1_700_000_000))  # from 2023: listed last
+    listed = cvlib.custom_tags(lib)
+    assert [t["tag"] for t in listed][::2] == ["linkedin-post", "by-hand"] and {t["tag"] for t in listed} == {
+        "linkedin-post", "forum-vivatech", "by-hand"}
+    fv = next(t for t in listed if t["tag"] == "forum-vivatech")
+    assert fv["note"] == "job fair" and sorted(f["variant"] for f in fv["files"]) == ["DATA_EN", "DATA_FR", "VISION_EN"]
+    assert next(t for t in listed if t["tag"] == "by-hand")["files"][0]["file"] == "old.pdf"
+
+    (folder / "CV_Zineddine_Bouhadjira_Data_Scientist_FR.pdf").unlink()  # deleted by hand: no longer listed
+    assert len(next(t for t in cvlib.custom_tags(lib) if t["tag"] == "forum-vivatech")["files"]) == 2
+    cvlib.delete_custom("forum-vivatech", lib, "CV_Zineddine_Bouhadjira_Data_Scientist.pdf")
+    assert [f["variant"] for f in next(t for t in cvlib.custom_tags(lib) if t["tag"] == "forum-vivatech")["files"]] \
+        == ["VISION_EN"]
+    cvlib.delete_custom("forum-vivatech", lib)
+    assert not folder.exists() and "forum-vivatech" not in {t["tag"] for t in cvlib.custom_tags(lib)}
+
+
+def test_a_custom_tag_is_refused_when_empty_or_already_an_offer_s_tag(tmp_path, monkeypatch):
+    monkeypatch.setattr(cvlib, "build_pdf", _fake_build([]))
+    lib = tmp_path / "lib"
+    _library(lib)
+    v = cvlib.designs(lib)["CV-classic"][0]
+    with pytest.raises(ValueError):
+        cvlib.make_custom_cvs([v], " !! ", "", {}, lib)
+    with pytest.raises(ValueError):
+        cvlib.make_custom_cvs([v], "bnp-paribas-data-1a2b", "", {}, lib, taken={"bnp-paribas-data-1a2b"})
+    with pytest.raises(ValueError):
+        cvlib.make_custom_cvs([], "fair", "", {}, lib)
+    assert not (lib / "Tagged").exists() or not any((lib / "Tagged").iterdir())
+
+
+def test_deleting_a_custom_tag_never_leaves_the_tagged_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(cvlib, "build_pdf", _fake_build([]))
+    lib = tmp_path / "lib"
+    _library(lib)
+    cvlib.make_custom_cvs([cvlib.designs(lib)["CV-classic"][0]], "fair", "", {}, lib)
+    cvlib.delete_custom("..", lib)
+    cvlib.delete_custom("../CV-classic", lib)
+    cvlib.delete_custom("fair", lib, "../../CV-classic/source/preamble.tex")
+    cvlib.delete_custom("fair", lib, "tag.json")
+    assert (lib / "CV-classic" / "source" / "preamble.tex").is_file() and (lib / "Tagged" / "fair" / "tag.json").is_file()
+    assert len(cvlib.custom_tags(lib)) == 1
+
+
+def test_a_custom_tag_cv_is_built_with_the_tag_on_every_link(tmp_path, monkeypatch):
+    import subprocess
+    if subprocess.run(["kpsewhich", "qrcode.sty"], capture_output=True).returncode:
+        pytest.skip("qrcode.sty missing")
+    monkeypatch.setattr(cvlib, "FIT_FILE", tmp_path / "fit.json")
+    lib = tmp_path / "lib"
+    _library(lib)
+    v = next(x for x in cvlib.designs(lib)["CV-classic"] if x.key == "VISION_EN")
+    cvlib.make_custom_cvs([v], "jobdating-paris", "", {"first_name": "Zineddine", "last_name": "Bouhadjira"}, lib)
+    pdf = lib / "Tagged" / "jobdating-paris" / "CV_Zineddine_Bouhadjira_Computer_Vision_Engineer.pdf"
+    import pymupdf
+    with pymupdf.open(pdf) as d:
+        assert d.page_count == 1
+        assert {lk["uri"] for lk in d[0].get_links() if lk.get("uri")} == {"https://me.example.io/?ref=jobdating-paris.pdf"}
+
+
+def test_every_version_of_a_tagged_cv_is_kept_and_the_newest_has_the_clean_name(tmp_path, monkeypatch):
+    """The user's request (25 Dec 2026): every version of a tagged CV saved, each one seen and removed in the app."""
+    calls = []
+    monkeypatch.setattr(cvlib, "build_pdf", _fake_build(calls))
+    lib = tmp_path / "lib"
+    _library(lib)
+    v = next(x for x in cvlib.designs(lib)["CV-classic"] if x.key == "VISION_EN")
+    folder = lib / "Tagged" / "fair"
+    cvlib.make_custom_cvs([v], "fair", "", {}, lib)
+    v.body.write_text(v.body.read_text(encoding="utf-8").replace("OpenCV", "OpenCV, PyTorch"), encoding="utf-8")
+    cvlib.make_custom_cvs([v], "fair", "", {}, lib)  # the CV was edited: a second version
+    assert sorted(p.name for p in folder.glob("*.pdf")) == ["CV_Computer_Vision_Engineer.pdf",
+                                                            "CV_Computer_Vision_Engineer_v1.pdf"]
+    files = cvlib.custom_tags(lib)[0]["files"]
+    assert [(f["version"], f["latest"]) for f in files] == [(2, True), (1, False)]  # newest first
+    assert len(calls) == 2
+    cvlib.make_custom_cvs([v], "fair", "", {}, lib)
+    assert len(calls) == 2 and len(list(folder.glob("*.pdf"))) == 2  # unchanged: no third copy
+    cvlib.delete_custom("fair", lib, "CV_Computer_Vision_Engineer.pdf")  # the newest removed: v1 takes its name back
+    files = cvlib.custom_tags(lib)[0]["files"]
+    assert [(f["file"], f["version"], f["latest"]) for f in files] == [("CV_Computer_Vision_Engineer.pdf", 1, True)]
+
+
+def test_an_offer_s_cv_can_take_a_tag_the_user_types_and_keeps_its_versions(tmp_path, session, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cvlib, "build_pdf", _fake_build(calls))
+    lib = tmp_path / "lib"
+    _library(lib)
+    vs = {v.key: v for v in cvlib.designs(lib)["CV-classic"]}
+    rec = cvlib.make_tracked_cv(session, vs["DATA_EN"], "BNP Paribas", "Data Scientist", "u1", tag="BNP Forum")
+    assert rec.tag == "bnp-forum" and rec.link == "https://me.example.io/?ref=bnp-forum.pdf"
+    assert Path(rec.pdf_path) == lib / "Tagged" / "bnp-forum" / "CV_Data_Scientist.pdf"
+    assert cvlib.custom_tags(lib)[0]["kind"] == "offer" and cvlib.custom_tags(lib)[0]["employer"] == "BNP Paribas"
+    assert cvlib.make_tracked_cv(session, vs["DATA_EN"], "BNP Paribas", "", "u1", tag="bnp-forum").id == rec.id
+    assert len(calls) == 1  # the same CV, the same tag: nothing compiled
+    with pytest.raises(ValueError):  # another offer
+        cvlib.make_tracked_cv(session, vs["DATA_EN"], "Société Générale", "", "u2", tag="bnp-forum")
+    cvlib.make_custom_cvs([vs["VISION_EN"]], "vivatech", "", {}, lib)
+    with pytest.raises(ValueError):  # the user's own tag of a job fair
+        cvlib.make_tracked_cv(session, vs["DATA_EN"], "Airbus", "", "u3", tag="vivatech")
+    with pytest.raises(ValueError):  # and the other way round
+        cvlib.make_custom_cvs([vs["VISION_EN"]], "bnp-forum", "", {}, lib)
+    vs["DATA_EN"].body.write_text(vs["DATA_EN"].body.read_text(encoding="utf-8") + "% edited\n", encoding="utf-8")
+    again = cvlib.make_tracked_cv(session, vs["DATA_EN"], "BNP Paribas", "", "u1")  # the CV edited: a new version
+    assert again.id == rec.id and again.tag == "bnp-forum" and len(calls) == 3 and calls[-1][0] == "DATA_EN"
+    assert sorted(p.name for p in (lib / "Tagged" / "bnp-forum").glob("*.pdf")) == ["CV_Data_Scientist.pdf",
+                                                                                    "CV_Data_Scientist_v1.pdf"]
+    cvlib.delete_custom("bnp-forum", lib, "CV_Data_Scientist.pdf", session)  # its record follows the newest left
+    assert Path(session.get(store.TrackedCV, rec.id).pdf_path).is_file()
+    cvlib.delete_custom("bnp-forum", lib, s=session)
+    assert session.query(store.TrackedCV).filter_by(tag="bnp-forum").count() == 0
+
+
+def test_a_saved_cv_can_be_viewed_in_the_app(tmp_path):
+    import pymupdf
+    pdf = tmp_path / "cv.pdf"
+    with pymupdf.open() as d:
+        d.new_page().insert_text((72, 72), "Data Scientist")
+        d.save(pdf)
+    png = cvlib.page_png(pdf, 600)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and cvlib.page_png(pdf, 600) is png  # made once while the file is unchanged

@@ -28,12 +28,13 @@ Optional: a LaTeX distribution (`latexmk`), to compile cover letters to PDF.
    uploaded file shows how many of its websites were searched: read, partly read, blocked or failed, and not reached
    (the scan stopped first). The websites not searched are listed under the bars at the end.
 
-The **Statistics** page keeps every computation of the statistics and compares two of them. A row is stored at the end of every scan (that scan's own figures, finished or not), every 15 days and after a scan with "Update statistics after this scan" ticked (the market of the last 15 days), and with **Compute now**. Each row holds the offers found, analysed and relevant, the relevance and CV-match spread, the offers per role family (robotics, computer vision, audio & speech, LLM & AI agents, data science & risk, machine learning, read from the title), contracts, the most requested skills and the skills missing from the CV with their share, companies, cities, offers per website, and for a scan the websites with 0 offers or an error, its duration and AI calls. A skill counts only when the offer names it, so a model's guess is dropped; "missing from your CV" are the skills the offers name that the CV does not mention. The offers' facts are kept 6 months for the 15-day statistics, even though each scan starts fresh. The **AI quota** page shows what each AI key has left.
+The **Statistics** page keeps every computation of the statistics and compares two of them. A row is stored at the end of every scan (that scan's own figures, finished or not), every 15 days and after a scan with "Update statistics after this scan" ticked (the market of the last 15 days), and with **Compute now**. Each row holds the offers found, analysed and relevant, the relevance and CV-match spread, the offers per role family (robotics, computer vision, audio & speech, LLM & AI agents, data science & risk, machine learning, read from the title), contracts, the most requested skills and the skills missing from the CV with their share, companies, cities, offers per website, and for a scan the websites with 0 offers or an error, its duration and AI calls. A skill counts only when the offer names it, so a model's guess is dropped; "missing from your CV" are the skills the offers name that the CV does not mention. The offers' facts are kept 6 months for the 15-day statistics, even though each new scan discards the last one's results. The **AI quota** page shows what each AI key has left.
 
 The **Results** page has five views: Relevant, To check, Not analysed, Excluded and All. The table uses the screen's
 width and shows 20 offers at once. Each offer shows the evidence for its date and place, how long it has been online,
-its contract, its relevance and its CV match; the list exports to CSV. Every launch starts a fresh session.
-Settings, keys and CVs are kept.
+its contract, its relevance and its CV match; the list exports to CSV. Closed and opened again, the app shows what it
+showed: the websites, the results and the scan panel (its figures and activity log, saved every 15 s during a scan and at
+the stop). The last results are discarded only when a new scan starts (**Start**). Settings, keys and CVs are kept.
 
 Offers read in the last 24 hours are kept with their AI analysis, even after a restart or a new file: a new scan does not
 open their pages again, and the AI does not analyse them again, which saves the AI quota. An analysis is reused only for
@@ -92,11 +93,20 @@ earlier applications at the same company ("mistral.ai" and "Mistral AI" are one 
 
 **CVs.** The folder holds `<design>/source/preamble.tex` and `body_<ROLE>_<LANG>.tex` files, read again every time.
 **Design** is used for every new CV. **Visits** takes the portfolio's visit sheet downloaded as CSV (File › Download ›
-CSV).
+CSV). **Custom tag**: your own word on the QR
+code and links (a job fair, a LinkedIn post, a recruiter you met), for one or more CVs at once; the line under the
+fields shows the address the QR code will open. **Saved** lists every tagged CV (an offer's or your own tag), newest
+first, with its company or note, CVs, number of versions and portfolio visits; pick a tag and a version, then
+**Download**, **View** (the page itself), **Link** (the tagged address to paste in an email or a post) or **Delete** (this
+version, or the whole tag).
 
 **Applications.** **After N days**: when an application with no answer comes back to "Follow up today". **Email** opens
 the follow-up in your mail program: add the address, check, send. **Done** notes it and hides it for N days, or until
 the company opens your portfolio. **Remove**: tick, then Save changes.
+**New tracked CV**: Company, Job title, Offer link, any CV of any design; **Generate**, or **Generate and fill** (the CV,
+then its offer filled with it; the fields empty for the next offer, the fills queue up). See "Tracking IDs".
+**Tracking IDs**: **Find** takes an ID, a visit's tag (`ID.qr`) or the whole portfolio link; pick an ID to download its
+CV or **Open and fill** its offer with that CV attached. **Delete CVs** empties the CVs' folder (the IDs stay).
 
 **Settings.** **AI mode**: Free (the best free model first; xAI, billed, only when every free quota is out), Paid first
 (your paid models in order; the free tiers take over when a paid key fails), One model (when it is out, the analysis
@@ -347,7 +357,22 @@ for which offer, from which CV.
   remembered in `data/cv_fit.json` (by source hash), so a CV compiles once (about 2 s) instead of trying every spacing.
   An adapted CV starts from its CV's spacing. If it does not fit on one page, the original wording is used.
 - **Applying.** "Fill" attaches the offer's tracked CV, and makes one first if the offer has none (on by default, page
-  "CVs"). PDFs are kept in `data/tracked_cvs/<tag>/`, and their records are kept between sessions.
+  "CVs"). Its record is kept between sessions.
+- **Where the PDFs are, every version kept** (25 Dec 2026). Every tagged CV, made for an offer or with your own tag, is
+  saved in the CV folder: `<library>/Tagged/<tag>/`, with `tag.json` (company or note, CVs, dates). A CV made again
+  under its tag never replaces the PDF sent before: the newest version has the clean name (the file to send, the one
+  "Fill" attaches), the older ones end in `_v1`, `_v2`… A version is saved only when the content changes (the CV
+  edited, another adaptation): the same CV picked again is the same file, nothing is compiled. Deleting the newest
+  version gives its clean name back to the one before. CVs made before 25 Dec 2026 stay in `data/tracked_cvs/<tag>/`.
+- **Custom tag** (card on the page "CVs"). A tag you choose instead of a company: it keeps only `[a-z0-9-]`, at most 36
+  characters (the portfolio keeps 40, and `.qr` / `.pdf` follow), and no word is dropped ("France Travail" →
+  `france-travail`). The QR code gets `?ref=<tag>.qr` and every link `?ref=<tag>.pdf`, as for a tracked CV; **Link**
+  gives the bare `?ref=<tag>` for an email or a post. The PDFs are saved in the CV folder itself,
+  `<library>/Tagged/<tag>/`, with `tag.json` (note, CVs, design, dates). The list is read from that folder, so it
+  survives a reset of the app's data, shows a PDF copied there by hand, and forgets a PDF deleted by hand. A tag already
+  saved gets the new CVs added (the same CV again is a new version only when it changed); DATA EN and DATA FR share a
+  title, so the second one's file name ends in `_FR`. A tag that is already an offer's tag is refused. The `Tagged`
+  folder is never read as a design (it has no `source/preamble.tex`).
 
 ### Who opened the portfolio
 The portfolio's visit sheet (Google Sheet, "link tag" column) records the tag of the CV whose QR code or link was
@@ -360,6 +385,18 @@ Each tracked CV has one tag and two ways in: the QR code prints `?ref=<tag>.qr` 
 printed or shown on another screen), and every link of the PDF (the portfolio link in the header, the QR code when
 clicked, its caption, "More projects") carries `?ref=<tag>.pdf`. Both are counted under the tag: "3× (1 scan + 2
 clicks)", and a follow-up reads "Portfolio opened 3× · QR scanned". CVs made before 24 Dec 2026 have the bare tag.
+
+### Tracking IDs (Applications page, `jobfinder/jobtrack.py`)
+Every **Generate** makes a new ID, `<company>-<6 characters>` (`thales-a1b2c3`), and the chosen CV with it: its QR code
+opens `?ref=<ID>.qr`, its portfolio link `?ref=<ID>.pdf`. The PDF is saved in `<CV folder>/Applications/<ID>/` and a row
+is added to `<CV folder>/job-tracking.csv` (Generated, Tracking ID, Company, Job title, Offer link, CV, CV file,
+Portfolio link, QR code link; UTF-8, opens in Excel). When the visit sheet shows an ID, paste it in **Find**: its row
+gives the job. **Open and fill** (or **Generate and fill** at once) opens the offer link in the application window and
+attaches that ID's CV (never another one), the form's job title and company taken from the row. Many offers in a row:
+type one, **Generate and fill**, type the next; the window fills them one after the other.
+
+**Delete CVs** deletes everything in `<CV folder>/Applications/` (nothing else) once the applications are sent: the CSV
+sits outside it, so every ID still gives its job. The folder can also be emptied by hand.
 
 ## What to do next (`jobfinder/followup.py`)
 
@@ -395,6 +432,13 @@ clicks)", and a follow-up reads "Portfolio opened 3× · QR scanned". CVs made b
   websites not read yet (and those cut short) and sends the offers not analysed yet to the AI first, with that scan's date
   range and search profile but today's AI keys and models, so credits or a key added in Settings are used. **Start again**
   reads every website from the first one (the offers read in the last 24 hours are still not opened or analysed again).
+- **Stopping the app stops everything** (Ctrl+C in its terminal, `kill`, or the launcher's terminal closed;
+  `jobfinder/shutdown.py`): the scan and the AI analysis stop at once (no website read, no AI request after it), the
+  scan is recorded as unfinished with every offer read and analysed so far, its panel is saved, and every process the
+  app started ends with it: its browsers (the app's own browser too, with its application tabs: submit them first),
+  pdflatex. Started again, the app shows everything as it was, and the Search page offers **Resume**: the websites
+  left, then the offers not analysed, then the relevant offers not matched with the CV yet. A finished scan is shown
+  finished, with its results, until the next **Start**.
 - **Websites that did not work**: after each scan (and while it runs), the Search page lists every website that was
   blocked, not reachable, gone (page not found), partly read, read without any offer, possibly incomplete, changed since
   the last scan or moved, with the reason and what to do; the list downloads as CSV. A career page that says it has no

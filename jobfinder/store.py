@@ -488,15 +488,19 @@ def wipe_session_data() -> bool:
                 LOG.warning("market history not updated: %s", e)
             for m in (Job, Source, CoverLetter):
                 s.query(m).delete()
-            # the AI's reading of a public lab page is kept 30 days: an unchanged page is not sent to the AI again.
-            # Every other answer (offer analysis, CV matching, letters) is deleted.
-            s.query(AICache).filter((AICache.kind.notin_(KEPT_AI_ANSWERS)) | (AICache.kind.is_(None))
-                                    | (AICache.created < utcnow() - timedelta(days=30))).delete(synchronize_session=False)
+            _drop_ai_answers(s)
             s.commit()
             drop_scan_record(s)  # its websites are gone: nothing left to resume
     except Exception as e:  # pragma: no cover
         LOG.warning("wipe failed: %s", e)
     return True
+
+
+def _drop_ai_answers(s):
+    """The AI's reading of a public lab page is kept 30 days: an unchanged page is not sent to the AI again. Every other
+    answer (offer analysis, CV matching, letters) is deleted."""
+    s.query(AICache).filter((AICache.kind.notin_(KEPT_AI_ANSWERS)) | (AICache.kind.is_(None))
+                            | (AICache.created < utcnow() - timedelta(days=30))).delete(synchronize_session=False)
 
 
 # --------------------------------------------------------------------------- offers kept 24 hours between scans
@@ -627,9 +631,11 @@ def scan_started(s, source_ids, cfg, profile, resume=None):
 
 def scan_ended(s, why="", resume_at=None):
     """The scan is over: finished (why ''), or not (why: the reason, shown with the offer to resume it). resume_at: when
-    the AI's quota frees up (time.time()), the scan resuming by itself then while the app is open."""
+    the AI's quota frees up (time.time()), the scan resuming by itself then while the app is open. Only a scan still
+    running is ended: the app stopped during the scan records it first (interrupted), and the scan's own last step, if
+    it gets there, does not overwrite that (26 Dec 2026)."""
     info = scan_record(s)
-    if info:
+    if info and info.get("state") == "running":
         set_setting(s, "last_scan", {**info, "state": "interrupted" if why else "finished", "why": why,
                                      "ended": utcnow().isoformat(), "resume_at": resume_at})
 
@@ -661,7 +667,16 @@ def unfinished_scan(s) -> dict | None:
     if info.get("state") != "interrupted" or not info.get("started"):
         return None
     todo, done, pending = scan_todo(s, info)
+    pending += _unmatched(s, info)  # stopped during the CV matching: the analysis' last step is resumed too
     return {**info, "todo": todo, "done": done, "pending": pending} if todo or pending else None
+
+
+def _unmatched(s, info) -> int:
+    """The scan's relevant offers not matched with the CVs yet, when a CV is uploaded and read."""
+    if not [c for c in s.query(CVDocument).filter_by(enabled=True) if c.status == "ok"]:
+        return 0
+    return s.query(Job).filter(Job.source_id.in_(list(info.get("source_ids") or [])), Job.status == "relevant",
+                               Job.match_score.is_(None)).count()
 
 
 def restart_session(s):
@@ -679,6 +694,15 @@ def restart_session(s):
     s.query(Source).update({Source.status: "not_started", Source.jobs_found: 0, Source.last_error: ""})
     s.commit()
     drop_scan_record(s)
+
+
+def start_fresh(s):
+    """A new scan (Start) while the last one's results are still there: they are discarded now, as the app's launch did
+    before 26 Dec 2026 (the user's request: closed and opened again, the app shows the last results until the next scan).
+    Its offers are kept 24 hours (not opened nor analysed again), the results cleared, the websites kept."""
+    restart_session(s)
+    _drop_ai_answers(s)
+    s.commit()
 
 
 def load_new_sources(s, urls: list[str], origins: dict | None = None) -> int:

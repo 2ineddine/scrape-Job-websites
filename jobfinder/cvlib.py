@@ -701,50 +701,217 @@ def existing_for(s, job_uid: str, v: Variant) -> TrackedCV | None:
             .order_by(TrackedCV.id.desc()).first())
 
 
+# --------------------------------------------------------------------------- tagged CVs on the disk, every version kept
+# (25 Dec 2026, the user's requests) Every CV that carries a tag, made for an offer or with a tag of the user's choosing
+# (a job fair, a LinkedIn post, a recruiter met in person), is kept in the CV folder itself, <library>/Tagged/<tag>/,
+# with tag.json (what was made, for whom, when). A CV made again under its tag never replaces the PDF sent before: the
+# newest version has the CV's clean name (the file to send, the one 'Fill' attaches), the older ones '<name>_v1.pdf',
+# '<name>_v2.pdf'... A version is saved only when the content changes (the CV edited, another adaptation, the
+# applicant's name): the same CV picked again is the same file. The list is read from the disk, so it outlives the
+# app's database and shows a PDF copied there by hand.
+TAGGED = "Tagged"  # never a design: designs() wants <folder>/source/preamble.tex
+TAG_MAX = 36  # the portfolio keeps 40 characters of ?ref=, and '.qr' / '.pdf' follow the tag
+_META = "tag.json"
+
+
+def tagged_dir(library: Path | str | None = None) -> Path:
+    return Path(library or DEFAULT_LIBRARY).expanduser() / TAGGED
+
+
+def clean_custom_tag(text: str) -> str:
+    """'Forum VivaTech 2027 !' -> 'forum-vivatech-2027': the characters the portfolio keeps ([a-z0-9-]; '.' would read
+    as a channel), at most 36. Unlike slug(), no word is dropped ('france-travail' stays whole)."""
+    t = unicodedata.normalize("NFKD", (text or "").lower())
+    t = "".join(ch for ch in t if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "-", t).strip("-")[:TAG_MAX].rstrip("-")
+
+
+def _read_meta(folder: Path) -> dict:
+    try:
+        d = json.loads((folder / _META).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_meta(folder: Path, meta: dict) -> None:
+    tmp = folder / (_META + ".tmp")
+    tmp.write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, folder / _META)
+
+
+def _now() -> str:
+    from datetime import datetime
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _versions(meta: dict, v: Variant) -> list[dict]:
+    return [f for f in meta.get("files", []) if isinstance(f, dict) and f.get("file")
+            and f.get("design") == v.design and f.get("variant") == v.key]
+
+
+def _latest(folder: Path, versions: list[dict]) -> dict | None:
+    """The newest version still on the disk."""
+    live = [f for f in versions if (folder / f["file"]).is_file()]
+    return max(live, key=lambda f: (f.get("version") or 1, f.get("made") or ""), default=None)
+
+
+def _promote(folder: Path, entry: dict) -> None:
+    """The newest version of a CV carries its clean name again (the one above it was deleted)."""
+    name = entry.get("name") or entry["file"]
+    if entry["file"] != name and not (folder / name).exists():
+        os.replace(folder / entry["file"], folder / name)
+        entry["file"] = name
+
+
+def _content_sha(v: Variant, body: str | None, link: str, qr: str) -> str:
+    """What a version is made of: the design, the body compiled and the tagged links (same sha: same PDF)."""
+    pre = (v.source / "preamble.tex").read_text(encoding="utf-8")
+    b = v.body.read_text(encoding="utf-8") if body is None else body
+    return hashlib.sha256("\0".join((pre, b, link, qr)).encode()).hexdigest()[:16]
+
+
+def _free_name(folder: Path, meta: dict, v: Variant, applicant: dict | None) -> str:
+    """The CV's file name in its tag ('CV_First_Last_Data_Scientist.pdf'). DATA EN and DATA FR may share a title: the
+    language, then the design, tell two CVs of one tag apart."""
+    base = file_name(applicant or {}, v)[:-4]
+    others = {f.get("name") or f.get("file") for f in meta.get("files", []) if isinstance(f, dict)
+              and not (f.get("design") == v.design and f.get("variant") == v.key)}
+    for n in (f"{base}.pdf", f"{base}_{v.lang}.pdf", f"{base}_{v.lang}_{slug(v.design, 30)}.pdf"):
+        if n not in others and not (folder / n).exists():
+            return n
+    return f"{base}_{secrets.token_hex(2)}.pdf"
+
+
+def _save_version(folder: Path, meta: dict, v: Variant, applicant, link: str, qr: str, body, build) -> tuple[dict, bool]:
+    """The CV's newest version in its tag folder: the one saved already when the content is the same (nothing is
+    compiled), else build(out) (-> the body it compiled, None for the CV's own) saved under the CV's clean name, the
+    version before it renamed '<name>_v<k>.pdf'. A build that fails changes nothing. -> (its tag.json entry, new?)"""
+    folder.mkdir(parents=True, exist_ok=True)
+    versions = _versions(meta, v)
+    cur = _latest(folder, versions)
+    sha = _content_sha(v, body, link, qr)
+    if cur is not None and cur.get("sha") == sha:
+        _promote(folder, cur)
+        return cur, False
+    with tempfile.TemporaryDirectory(prefix="cvv_") as tmp:
+        built = Path(tmp) / "cv.pdf"
+        used = build(built)
+        if used != body:  # the adapted body did not build: the CV's own wording did
+            sha = _content_sha(v, used, link, qr)
+            if cur is not None and cur.get("sha") == sha:
+                _promote(folder, cur)
+                return cur, False
+        if cur is not None and cur["file"] == (cur.get("name") or cur["file"]):  # the newest so far keeps its PDF
+            stem, k = Path(cur["file"]).stem, cur.get("version") or 1
+            old = f"{stem}_v{k}.pdf"
+            while (folder / old).exists():
+                old = f"{stem}_v{k}_{secrets.token_hex(2)}.pdf"
+            os.replace(folder / cur["file"], folder / old)
+            cur["file"] = old
+        name = _free_name(folder, meta, v, applicant)
+        part = folder / (name + ".part")
+        shutil.copyfile(built, part)
+        os.replace(part, folder / name)
+    entry = {"file": name, "name": name, "design": v.design, "variant": v.key,
+             "title": headline(v.body).split("|")[0].strip(), "made": _now(),
+             "version": max((f.get("version") or 1 for f in versions), default=0) + 1, "sha": sha, "src": _sha(v)}
+    meta.setdefault("files", []).append(entry)
+    return entry, True
+
+
+def _source_changed(rec: TrackedCV, v: Variant) -> bool:
+    """True when the CV's LaTeX changed since the record's newest PDF was made: a new version is due."""
+    folder = Path(rec.pdf_path).parent
+    cur = _latest(folder, _versions(_read_meta(folder), v))
+    try:
+        return bool(cur and cur.get("src") and cur["src"] != _sha(v))
+    except OSError:
+        return False
+
+
+def _same_owner(rec: TrackedCV, job_uid: str, employer: str) -> bool:
+    """A tag the user typed is reused only for the same offer (without an offer: the same company)."""
+    if job_uid or rec.job_uid:
+        return (rec.job_uid or "") == (job_uid or "")
+    return slug(rec.employer or "") == slug(employer or "")
+
+
 def make_tracked_cv(s, v: Variant, employer: str, title: str = "", job_uid: str = "", offer_url: str = "",
-                    applicant: dict | None = None, offer_text: str = "", ask=None, reuse: bool = True) -> TrackedCV:
+                    applicant: dict | None = None, offer_text: str = "", ask=None, reuse: bool = True,
+                    tag: str = "", root: Path | str | None = None) -> TrackedCV:
     """The CV for one application: a tag, the PDF with the tagged QR code, and its record. With 'ask' (the AI) and
     the offer's text, the profile and bullets are adapted to the offer first (tailor_body); any problem there (no AI,
     no consent, a refused rewrite, a page overflow) leaves the CV's own wording.
     reuse (the default): one tag per company and CV (24 Dec 2026), also when app._make_tracked's own check (the offer's
     latest CV) misses it: the offer's record of this same CV is reused (measured in the app: CV A, then CV B, then A
-    again made a third tag; a retried adaptation made a new tag at every click). It is returned as it is, or rebuilt
-    under its tag when the adaptation is asked and it has none yet, or its PDF is gone. reuse=False: a new tag always
-    (a caller that asks for a new one); without an offer (the CVs page) every CV made is a new one."""
+    again made a third tag; a retried adaptation made a new tag at every click). It is returned as it is, or made again
+    under its tag when the adaptation is asked and it has none yet, its PDF is gone or its CV was edited. reuse=False:
+    a new tag always; without an offer (the CVs page) every CV made is a new one.
+    tag (25 Dec 2026): the user's own tag in place of company-role-xxxx; refused when it belongs to another offer's CV
+    or is a custom tag. Every PDF is kept, one version per content, in <library>/Tagged/<tag>/ (_save_version).
+    root (26 Dec 2026): another folder for <tag>/ (the Applications page's own, which the user empties at will)."""
     url = portfolio_url(v.source.parent)
     if not url:
         raise RuntimeError(f"no QR code address found in {v.design}/source/preamble.tex")
-    old = existing_for(s, job_uid, v) if reuse else None
+    library = v.source.parent.parent
+    mine = ""
+    if (tag or "").strip():
+        mine = clean_custom_tag(tag)
+        if not mine:
+            raise ValueError("a tag needs letters or digits")
+        old = s.query(TrackedCV).filter_by(tag=mine).first()
+        if old is not None and not _same_owner(old, job_uid, employer):
+            raise ValueError(f"'{mine}' is already the tag of the CV made for {old.employer or 'another offer'}")
+        there = tagged_dir(library) / mine
+        if old is None and there.is_dir() and _read_meta(there).get("kind") != "offer":
+            raise ValueError(f"'{mine}' is already a custom tag")
+    else:
+        old = existing_for(s, job_uid, v) if reuse else None
     want_ai = ask is not None and bool((offer_text or "").strip())
-    if old is not None and old.pdf_path and Path(old.pdf_path).is_file() and (not want_ai or adaptation(old)[0]):
+    if old is not None and (old.design, old.variant) == (v.design, v.key) and old.pdf_path \
+            and Path(old.pdf_path).is_file() and (not want_ai or adaptation(old)[0]) and not _source_changed(old, v):
         old.created = utcnow()  # picked again: the offer's CV once more (latest_for)
         s.commit()
         return old
-    tag = old.tag if old is not None else new_tag(s, employer or "company", v.role)
+    tag = old.tag if old is not None else (mine or new_tag(s, employer or "company", v.role))
     link, qr = tagged_url(url, tag, "pdf"), tagged_url(url, tag, "qr")  # a click in the PDF / a scan of the QR code
-    out = OUT_DIR / tag / file_name(applicant or {}, v)
-    body, changes, why = None, [], ""
+    folder = (Path(root) if root else tagged_dir(library)) / tag
+    body, state = None, {"changes": [], "why": ""}
     if want_ai:
         try:
             original = v.body.read_text(encoding="utf-8")
-            body, changes = tailor_body(original, original, title, employer, offer_text, v.lang, ask)
-            why = "" if changes else "the AI changed nothing it could safely change"
+            body, state["changes"] = tailor_body(original, original, title, employer, offer_text, v.lang, ask)
+            state["why"] = "" if state["changes"] else "the AI changed nothing it could safely change"
         except Exception as e:  # noqa: BLE001 - the AI is optional: the CV is made anyway
-            why = str(e)[:200]
-    try:
-        pdf = build_pdf(v, out, link, url, body if changes else None, qr)
-    except Exception as e:  # noqa: BLE001 - the adapted version only: the CV's own wording is always built
-        if not changes:
-            raise
-        why = "the adapted version did not fit on one page" if isinstance(e, DoesNotFit) else \
-            f"the adapted version did not compile: {e}"[:200]
-        pdf, changes = build_pdf(v, out, link, url, qr_link=qr), []
+            state["why"] = str(e)[:200]
+
+    def build(out: Path):
+        if state["changes"]:
+            try:
+                build_pdf(v, out, link, url, body, qr)
+                return body
+            except Exception as e:  # noqa: BLE001 - the adapted version only: the CV's own wording is always built
+                state["why"] = "the adapted version did not fit on one page" if isinstance(e, DoesNotFit) else \
+                    f"the adapted version did not compile: {e}"[:200]
+                state["changes"] = []
+        build_pdf(v, out, link, url, qr_link=qr)
+        return None
+    meta = _read_meta(folder) or {"tag": tag, "created": _now(), "files": []}
+    meta.update({k: val for k, val in (("employer", (employer or "")[:200]), ("title", (title or "")[:300]),
+                                       ("offer_url", (offer_url or "")[:1000]), ("job_uid", job_uid or "")) if val})
+    meta.update(tag=tag, kind="offer", portfolio=url)
+    entry, _ = _save_version(folder, meta, v, applicant, link, qr, body if state["changes"] else None, build)
+    changes, why = state["changes"], state["why"]
+    entry["adapted"] = len(changes)
+    meta["updated"] = _now()
+    _write_meta(folder, meta)
+    pdf = folder / entry["file"]
     note = json.dumps({"adapted": changes, "why": why}, ensure_ascii=False)
-    if old is not None:  # the same tag, its PDF made again (adapted now, or deleted from the disk)
-        if old.pdf_path and Path(old.pdf_path) != Path(pdf) and Path(old.pdf_path).parent == Path(pdf).parent:
-            Path(old.pdf_path).unlink(missing_ok=True)  # the applicant's name changed: one PDF per tag
+    if old is not None:  # the same tag, a new version (adapted now, its CV edited, its PDF deleted, or another CV)
         rec = old
         rec.link, rec.pdf_path, rec.note, rec.created = link, str(pdf), note, utcnow()
+        rec.design, rec.variant = v.design, v.key
         rec.employer, rec.title = (employer or "")[:200] or rec.employer, (title or "")[:300] or rec.title
         rec.offer_url = (offer_url or "")[:1000] or rec.offer_url
     else:
@@ -755,6 +922,145 @@ def make_tracked_cv(s, v: Variant, employer: str, title: str = "", job_uid: str 
     s.commit()
     LOG.info("tracked CV %s (%s/%s) for %s", tag, v.design, v.key, employer)
     return rec
+
+
+def make_custom_cvs(variants: list[Variant], tag: str, note: str = "", applicant: dict | None = None,
+                    library: Path | str | None = None, taken=()) -> dict:
+    """The CVs given, their QR code and portfolio links carrying the user's own tag ('<tag>.qr' for a scan, '<tag>.pdf'
+    for a click, as tracked CVs), saved in <library>/Tagged/<tag>/. A tag already there gets these CVs added; a CV made
+    again under it is a new version when its content changed, else the same file. 'taken': the tags of the offers'
+    CVs, refused (two meanings for one tag). -> the tag's tag.json, with 'made' and 'same' (the CVs unchanged)."""
+    tag = clean_custom_tag(tag)
+    if not tag:
+        raise ValueError("a tag needs letters or digits")
+    folder = tagged_dir(library) / tag
+    if tag in set(taken) or _read_meta(folder).get("kind") == "offer":
+        raise ValueError(f"'{tag}' is already the tag of an offer's CV")
+    if not variants:
+        raise ValueError("no CV chosen")
+    meta = _read_meta(folder) or {"tag": tag, "created": _now(), "files": []}
+    meta.update(tag=tag, kind="custom")
+    if (note or "").strip():
+        meta["note"] = note.strip()[:200]
+    made, same = [], []
+    try:
+        for v in variants:
+            url = portfolio_url(v.source.parent)
+            if not url:
+                raise RuntimeError(f"no QR code address found in {v.design}/source/preamble.tex")
+            link, qr = tagged_url(url, tag, "pdf"), tagged_url(url, tag, "qr")
+
+            def build(out, v=v, link=link, url=url, qr=qr):
+                build_pdf(v, out, link, url, qr_link=qr)
+                return None
+            _, new = _save_version(folder, meta, v, applicant, link, qr, None, build)
+            (made if new else same).append(v.key)
+            meta["portfolio"] = url
+    finally:  # what was made before a failure is recorded; a tag left without any PDF is not kept
+        if folder.is_dir():
+            if any(folder.glob("*.pdf")):
+                meta["updated"] = _now()
+                _write_meta(folder, meta)
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
+    LOG.info("custom-tag CVs %s: %s new, %s unchanged", tag, made, same)
+    return {**meta, "made": made, "same": same}
+
+
+def custom_tags(library: Path | str | None = None) -> list[dict]:
+    """Every tag saved in <library>/Tagged/ (an offer's or the user's own), the latest made first: its tag.json with the
+    versions still on the disk, newest first, each with 'path' and 'latest' (the newest of its CV, the file to send),
+    plus PDFs put there by hand. A folder without any PDF is left out."""
+    root = tagged_dir(library)
+    out = []
+    if not root.is_dir():
+        return out
+    for folder in root.iterdir():
+        if not folder.is_dir():
+            continue
+        meta = _read_meta(folder)
+        known = [dict(f, path=str(folder / f["file"])) for f in meta.get("files", [])
+                 if isinstance(f, dict) and f.get("file") and (folder / f["file"]).is_file()]
+        names = {f["file"] for f in known}
+        extra = [{"file": p.name, "name": p.name, "design": "", "variant": "", "title": p.stem, "path": str(p),
+                  "made": _when_file(p), "latest": True} for p in sorted(folder.glob("*.pdf")) if p.name not in names]
+        if not known and not extra:
+            continue
+        newest: dict = {}
+        for f in known:
+            k = (f.get("design"), f.get("variant"))
+            if k not in newest or (f.get("version") or 1) > (newest[k].get("version") or 1):
+                newest[k] = f
+        for f in known:
+            f["latest"] = newest[(f.get("design"), f.get("variant"))] is f
+        files = sorted(known + extra, key=lambda f: (f.get("made") or "", f.get("version") or 0), reverse=True)
+        out.append({"tag": folder.name, "kind": meta.get("kind") or "custom", "note": meta.get("note", ""),
+                    "employer": meta.get("employer", ""), "title": meta.get("title", ""),
+                    "offer_url": meta.get("offer_url", ""), "files": files,
+                    "created": meta.get("created") or min(f["made"] for f in files),
+                    "updated": meta.get("updated") or max(f["made"] for f in files),
+                    "portfolio": meta.get("portfolio", ""), "folder": str(folder)})
+    return sorted(out, key=lambda t: t["updated"], reverse=True)
+
+
+def _when_file(p: Path) -> str:
+    from datetime import datetime
+    return datetime.fromtimestamp(p.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+
+
+def delete_custom(tag: str, library: Path | str | None = None, file: str = "", s=None) -> None:
+    """One version of the tag ('file': the version before it takes the CV's clean name back), else the whole tag;
+    never anything outside <library>/Tagged/<tag>/. With 's' (the database), an offer's record follows: its PDF is the
+    newest version left, or the record is deleted with the tag."""
+    root = tagged_dir(library).resolve()
+    folder = (root / (tag or "")).resolve()  # the folder's own name (custom_tags' 'tag'), also one made by hand
+    if not tag or folder.parent != root or not folder.is_dir():
+        return
+    if file:
+        p = (folder / file).resolve()
+        if p.parent != folder or p.suffix.lower() != ".pdf":
+            return
+        p.unlink(missing_ok=True)
+        meta = _read_meta(folder)
+        if meta:
+            gone = next((f for f in meta.get("files", []) if isinstance(f, dict) and f.get("file") == file), None)
+            meta["files"] = [f for f in meta.get("files", []) if f is not gone]
+            if gone is not None:
+                rest = [f for f in meta["files"] if isinstance(f, dict) and f.get("design") == gone.get("design")
+                        and f.get("variant") == gone.get("variant")]
+                cur = _latest(folder, rest)
+                if cur is not None:
+                    _promote(folder, cur)
+            _write_meta(folder, meta)
+        if any(folder.glob("*.pdf")):
+            if s is not None:
+                rec = s.query(TrackedCV).filter_by(tag=folder.name).first()
+                live = [dict(f) for f in meta.get("files", []) if isinstance(f, dict) and f.get("file")
+                        and (folder / f["file"]).is_file()] if meta else []
+                if rec is not None and live:
+                    mine = [f for f in live if (f.get("design"), f.get("variant")) == (rec.design, rec.variant)]
+                    rec.pdf_path = str(folder / max(mine or live, key=lambda f: f.get("made") or "")["file"])
+                    s.commit()
+            return
+    shutil.rmtree(folder, ignore_errors=True)
+    if s is not None:
+        s.query(TrackedCV).filter_by(tag=folder.name).delete()
+        s.commit()
+
+
+@lru_cache(maxsize=16)
+def _page_png(path: str, mtime_ns: int, width: int) -> bytes:
+    import pymupdf as fitz
+    with fitz.open(path) as d:
+        page = d[0]
+        zoom = width / page.rect.width
+        return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).tobytes("png")
+
+
+def page_png(path: str | Path, width: int = 900) -> bytes:
+    """A PDF's first page as a PNG ('View' on the CVs page), kept while the file is unchanged."""
+    p = Path(path)
+    return _page_png(str(p), p.stat().st_mtime_ns, width)
 
 
 def adaptation(rec: TrackedCV) -> tuple[list, str]:
@@ -777,13 +1083,14 @@ def latest_for(s, job_uid: str) -> TrackedCV | None:
 
 
 def delete_tracked(s, rec_id: int) -> None:
+    """The record and its PDFs: its tag folder with every version (or, made before 25 Dec 2026, data/tracked_cvs/<tag>)."""
     r = s.get(TrackedCV, rec_id)
     if r is None:
         return
     p = Path(r.pdf_path) if r.pdf_path else None
     s.delete(r)
     s.commit()
-    if p and p.parent.parent.resolve() == OUT_DIR.resolve():
+    if p and (p.parent.parent.resolve() == OUT_DIR.resolve() or p.parent.parent.name == TAGGED):
         shutil.rmtree(p.parent, ignore_errors=True)
 
 

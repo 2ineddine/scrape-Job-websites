@@ -1,6 +1,5 @@
 """app.py - Job Finder (dark navy look, Telegraf type only).   Run:  streamlit run app.py
 Flow: 1. career websites  ->  2. your CV  ->  3. analysis  ->  results."""
-import atexit
 import hashlib
 import html
 import json
@@ -21,8 +20,10 @@ from jobfinder import apply as apply_form
 from jobfinder import cv as cvm
 from jobfinder import cvlib
 from jobfinder import followup
+from jobfinder import jobtrack
 from jobfinder import llm
 from jobfinder import market
+from jobfinder import shutdown
 from jobfinder.analysis import analyze_pipeline
 from jobfinder.classify import OFFER_TYPES
 from jobfinder.config import (LOG, APPLICANT_DEFAULT, CONFIG_DEFAULT, PRESET_DAYS, PROFILE_DEFAULT, run_config, upgrade_config,
@@ -30,8 +31,8 @@ from jobfinder.config import (LOG, APPLICANT_DEFAULT, CONFIG_DEFAULT, PRESET_DAY
 from jobfinder.scan import PROBLEM_ORDER, Progress, run_scan, site_problem
 from jobfinder.store import (ENV_KEYS, CoverLetter, CVDocument, Job, SessionLocal, Source, ensure_gitignore, file_coverage,
                              get_setting, init_db, keep_recent_offers, keyword_sources, load_keys, save_key, delete_key,
-                             scan_ended, scan_running_elsewhere, set_setting, wipe_session_data, recent_count,
-                             forget_recent_offers, restart_session, unfinished_scan, Application, APPLICATION_STATES,
+                             scan_ended, scan_running_elsewhere, set_setting, recent_count,
+                             forget_recent_offers, restart_session, start_fresh, scan_record, unfinished_scan, unlock_scan, Application, APPLICATION_STATES,
                              add_application, applied_offers, set_applied, TrackedCV, company_from_url)
 from jobfinder.trim import essential_text
 from jobfinder.web import offer_link, pasted_urls
@@ -43,32 +44,57 @@ ensure_gitignore()
 st.html(f"<style>{(ASSETS / 'navy.css').read_text(encoding='utf-8')}</style>")
 
 
+def _save_progress(p, stopped=False):
+    """The Search page's scan panel (its figures and activity log) saved with the scan it belongs to: the next launch shows
+    it as it was (the user's request, 26 Dec 2026: closed and opened again, the app shows what it showed)."""
+    with SessionLocal() as s:
+        set_setting(s, "last_progress", {**p.saved(stopped), "scan": scan_record(s).get("started", "")})
+
+
+def _restore_progress(p):
+    """The last scan's panel back, when it belongs to the scan the database still holds (not after new websites)."""
+    with SessionLocal() as s:
+        saved, rec = get_setting(s, "last_progress", {}) or {}, scan_record(s)
+    if saved.get("d") and rec.get("started") and saved.get("scan") == rec["started"]:
+        p.restore(saved)
+
+
 @st.cache_resource
 def _launch():
-    """Runs once per launch: websites and offers from a previous run are deleted (fresh start), unless the last scan did
-    not finish: its websites and results stay, and the Search page offers to resume it or to start again."""
+    """Runs once per launch. Everything is kept from the last time (the user's request, 26 Dec 2026): the websites, the
+    results and the scan panel as they were; a scan that did not finish is offered to resume (Search page). The last
+    results are discarded only when a new scan starts (start_scan)."""
     p = Progress()
     with SessionLocal() as s:
-        left = unfinished_scan(s)
-    if not left:
-        wipe_session_data()  # the analysed offers are first copied into the market history
-    with SessionLocal() as s:
+        unfinished_scan(s)  # a scan cut without a stop (the computer turned off) is recorded as interrupted
         market.run_if_due(s)  # the statistics, every 15 days
         lib = (get_setting(s, "tracked_cv", {}) or {}).get("library") or None
+    _restore_progress(p)
     cvlib.warm(lib)  # each CV's one-page spacing, in the background: every CV is then made in one compile
 
-    def on_exit():  # the app is turned off
-        if p.snap()[0]["running"]:  # during a scan: it stays to be resumed, with every offer read so far
+    def keep_saving():  # during a scan, its panel saved every 15 s: shown again even after a cut without a stop
+        while True:
+            time.sleep(15)
+            if p.snap()[0]["running"]:
+                try:
+                    _save_progress(p)
+                except Exception as e:  # noqa: BLE001 - saved at the next turn
+                    LOG.warning("scan panel not saved: %s", e)
+    threading.Thread(target=keep_saving, daemon=True, name="progress-saver").start()
+
+    def on_stop():  # the app is turned off (Ctrl+C, kill): jobfinder/shutdown.py then ends every process it started
+        llm.STOPPING.set()  # no AI request is sent any more
+        p.cancel.set()  # every reading and every AI call in progress ends at its next step
+        running = p.snap()[0]["running"]
+        if running:  # during a scan: it stays to be resumed, with every offer read and analysed so far
             with SessionLocal() as s:
                 keep_recent_offers(s)
                 scan_ended(s, "the app was closed during the scan")
-            return
-        with SessionLocal() as s:
-            if unfinished_scan(s):
-                return
-        wipe_session_data()
+            unlock_scan()
+        _save_progress(p, stopped=running)  # the scan panel, shown as it is at the next launch
+        apply_form.stop_app_browser()  # the app's own browser (its tabs of applications) closes with it
 
-    atexit.register(on_exit)
+    shutdown.install(on_stop)
     return p
 
 
@@ -551,6 +577,8 @@ def start_scan(resume=None):
         ids, cfg, prof = resume["todo"], {**c, **resume.get("cfg", {})}, resume.get("profile") or p
     else:
         with SessionLocal() as s:
+            if s.query(Job).count():  # the last scan's results, kept until now (app closed and opened again): discarded
+                start_fresh(s)  # (its offers of the last 24 h are reused: not opened nor analysed again)
             keyword_sources(s, c)  # Hellowork searched with the profile's keywords (when ticked)
             ids = [r.id for r in s.query(Source).all()]
         cfg, prof = c, p
@@ -563,8 +591,11 @@ def start_scan(resume=None):
 def _scan_and_record(ids, cfg, prof, keys, resume=None):
     """The scan, then its own figures stored in the statistics history (every scan, finished or not)."""
     run_scan(ids, cfg, prof, prog, lambda pr, feed: analyze_pipeline(cfg, prof, keys, pr, feed), resume=resume)
+    if llm.STOPPING.is_set():  # the app is stopping: its own stop records the scan
+        return
     with SessionLocal() as s:
         market.record_scan(s, prog.snap()[0], dict(llm.USAGE))
+    _save_progress(prog)  # the scan panel as it ends: shown again at the next launch
 
 
 def _auto_resume(left):
@@ -934,12 +965,24 @@ def _free_page_reader():
     return ask
 
 
+def _tracked_offer(s, uid):
+    """An offer typed on the Applications page (a tracking ID, not among the results), as the application window needs
+    it: its title, company and link, from the CV made for it. None without one."""
+    from types import SimpleNamespace
+    rec = cvlib.latest_for(s, uid)
+    if rec is None:
+        return None
+    return SimpleNamespace(uid=uid, title=rec.title or "", employer=rec.employer or "", url=rec.offer_url or "",
+                           apply_url="", description="", location_original="", best_cv="", match_json={}, extra={})
+
+
 def _apply_cv(uid) -> str:
     """The CV the form's CV field takes, found at once (nothing is built here: the click must answer at once): the
     offer's tracked CV, else the uploaded CV that matches the offer best, else the first CV uploaded. The tracked CV
-    itself is made in the background while the offer's page opens (_prepare_application)."""
+    itself is made in the background while the offer's page opens (_prepare_application). A CV made for the offer on
+    the Applications page (a tracking ID) is always the one attached."""
     with SessionLocal() as s:
-        rec = cvlib.latest_for(s, uid) if _track_cfg()["fill"] else None
+        rec = cvlib.latest_for(s, uid) if _track_cfg()["fill"] or jobtrack.is_typed_key(uid) else None
         if rec:
             return rec.pdf_path
         j = s.query(Job).filter_by(uid=uid).first()
@@ -1086,7 +1129,7 @@ def _prepare_letter(uid):
     """The offer's short message written (the AI) in the window's background pool, while the offers asked before it
     fill: the user can go on to the next offer at once (a page rerun never stops it)."""
     with SessionLocal() as s:
-        j = s.query(Job).filter_by(uid=uid).first()
+        j = s.query(Job).filter_by(uid=uid).first() or _tracked_offer(s, uid)  # a tracking ID's offer: from its CV
         text, note = _apply_letter(s, j) if j is not None else ("", "offer gone")
     return {"letter": text, "letter_note": note}
 
@@ -1114,7 +1157,7 @@ def _apply_job(uid, code=""):
     keys."""
     text = _letter(uid)[0]
     with SessionLocal() as s:
-        j = s.query(Job).filter(Job.uid == uid).first()
+        j = s.query(Job).filter(Job.uid == uid).first() or _tracked_offer(s, uid)  # a tracking ID's offer too
         title, employer = (j.title or "", j.employer or "") if j is not None else ("", "")
         cvs = [x for x in s.query(CVDocument).filter_by(enabled=True).all() if x.status == "ok"]
         cv = next((x for x in cvs if j is not None and x.name == j.best_cv), cvs[0] if cvs else None)
@@ -1194,7 +1237,7 @@ def _apply_status(uid):
                 st.warning("Paste the whole link, starting with https://")
     if stt.get("state") == "by_email" and stt.get("mail"):  # the email ready in the user's mail program, files beside it
         with SessionLocal() as s:
-            title = s.query(Job.title).filter(Job.uid == uid).scalar() or ""
+            title = s.query(Job.title).filter(Job.uid == uid).scalar() or getattr(_tracked_offer(s, uid), "title", "")
         mail = apply_form.email_draft(stt["mail"], title, _letter(uid)[0])
         c1, c2, c3 = st.columns(3)
         c1.link_button("Write the email", mail["url"], icon=":material/mail:", width="stretch", help=f"To {stt['mail']}")
@@ -1631,11 +1674,141 @@ def _go(label, fn, icon, url_path=None, key=None):
     st.page_link(st.Page(fn, url_path=url_path) if url_path else st.Page(fn), label=label, icon=icon)
 
 
+def _cv_short(v) -> str:
+    """'DATA · EN — Data Scientist': the CV and its own title, short enough for a chip."""
+    return f"{v.role} · {v.lang} — {cvlib.headline(v.body).split('|')[0].strip()}"
+
+
+def _iso_local(text):
+    try:
+        return datetime.fromisoformat(text).astimezone()
+    except (TypeError, ValueError):
+        return None
+
+
+def _custom_tag_card(s, ds, design, lib, saved):
+    """CVs page, 'Custom tag': CVs whose QR code and portfolio links carry a tag the user chooses (a job fair, a post, a
+    recruiter met in person), saved in the CV folder (<library>/Tagged/<tag>/) and listed under 'Saved' (25 Dec 2026)."""
+    with st.container(border=True, key="card_custom_tag"):
+        section("Custom tag")
+        names = list(ds)
+        a, b, c = st.columns([1.2, 1.2, 1], vertical_alignment="top")
+        raw = a.text_input("Tag *", key="ct_tag", max_chars=60, placeholder="forum-vivatech")
+        note = b.text_input("Note", key="ct_note", max_chars=200, placeholder="Optional")
+        d = c.selectbox("Design", names, names.index(design) if design in names else 0, key="ct_design")
+        vs = ds[d]
+        x, y = st.columns([3, 1], vertical_alignment="bottom")
+        picks = x.multiselect("CVs", [v.key for v in vs], key=f"ct_cvs_{d}", placeholder="One or more",
+                              format_func=lambda k: _cv_short(next(v for v in vs if v.key == k)))
+        tag = cvlib.clean_custom_tag(raw)
+        taken = {t for (t,) in s.query(TrackedCV.tag).all()} | {t["tag"] for t in saved if t["kind"] == "offer"}
+        go = y.button("Make", icon=":material/qr_code_2:", type="primary", width="stretch", key="ct_make",
+                      disabled=not (tag and picks) or tag in taken)
+        if tag:  # what the QR code will open, before anything is made
+            site = re.sub(r"^https?://", "", cvlib.portfolio_url(vs[0].source.parent) or "portfolio")
+            st.caption(f":material/error: {tag} is an offer's tag" if tag in taken else
+                       f":material/link: {site}/?ref={tag}" + (" · existing tag" if tag in {t['tag'] for t in saved} else ""))
+        if go:
+            chosen = [v for v in vs if v.key in picks]
+            with st.spinner(f"Making {len(chosen)} CV{'s' if len(chosen) > 1 else ''}…"):
+                try:
+                    out = cvlib.make_custom_cvs(chosen, tag, note, APPLICANT, lib, taken)
+                except (ValueError, RuntimeError, OSError) as e:
+                    st.error(_short_err(e))
+                else:
+                    st.session_state["tl_pick"] = tag  # the list below opens on it
+                    st.toast(f"Saved in {cvlib.TAGGED}/{tag}" if out["made"] else "Unchanged: already saved",
+                             icon=":material/check:")
+                    st.rerun()
+
+
+def _version_label(f, design=False) -> str:
+    """'DATA · EN — Data Scientist · v2 latest · 25 Dec 15:14' (+ its design when the tag mixes designs; a PDF put there
+    by hand: its name)."""
+    if not f.get("variant"):
+        return f["file"]
+    when = _iso_local(f.get("made"))
+    return " · ".join(x for x in (f"{f['variant'].replace('_', ' · ')} — {f.get('title', '')}",
+                                  f"v{f.get('version') or 1}" + (" latest" if f.get("latest") else ""),
+                                  f"{when:%d %b %H:%M}" if when else "", f.get("design", "") if design else "") if x)
+
+
+def _tagged_list(s, saved, lib, portfolio):
+    """CVs page, 'Saved': every tagged CV of <library>/Tagged/ (an offer's tag or the user's own), the latest first,
+    with its versions (each one viewed, downloaded or deleted) and the portfolio visits of its tag (25 Dec 2026)."""
+    visits = _visits(s)
+    opened = sum(1 for t in saved if t["tag"] in visits)
+    h1, h2 = st.columns([4, 1], vertical_alignment="center")
+    h1.html(f'<div class="jf-section">Saved · {len(saved)}' + (f' · {opened} opened' if opened else '') + '</div>')
+    with h2.popover("Visits", icon=":material/visibility:", width="stretch"):
+        got = st.file_uploader("Visit sheet (CSV)", type="csv", key="visits_csv")
+        if got is not None and st.session_state.get("visits_done") != got.file_id:
+            tags = cvlib.read_visits(got.getvalue())
+            set_setting(s, "portfolio_visits", {"tags": tags, "imported": datetime.now().isoformat(timespec="minutes")})
+            st.session_state["visits_done"] = got.file_id
+            st.rerun()
+        imp = (get_setting(s, "portfolio_visits", {}) or {}).get("imported", "")
+        if imp:
+            st.caption(f"Last import: {imp.replace('T', ' ')}")
+    if not saved:
+        st.caption("None yet")
+        return
+    table = pd.DataFrame([{"made": _iso_local(t["updated"]), "tag": t["tag"], "for": t["employer"] or t["note"],
+                           "job": t["title"], "cvs": ", ".join(sorted({f["variant"].replace("_", " ") or "PDF"
+                                                                      for f in t["files"]})),
+                           "versions": len(t["files"]), "opened": cvlib.opened_label(visits.get(t["tag"])),
+                           "offer": web_link(t["offer_url"]) or None} for t in saved])
+    table = table.drop(columns=[c for c, empty in (("offer", table.offer.isna().all()), ("job", (table.job == "").all()))
+                                if empty])  # no empty column
+    st.dataframe(table, hide_index=True, width="stretch", height=min(360, 38 + 35 * len(saved)),
+                 column_config={"made": st.column_config.DatetimeColumn("Made", format="DD MMM, HH:mm"),
+                                "tag": st.column_config.TextColumn("Tag"),
+                                "for": st.column_config.TextColumn("Company / note", width="medium"),
+                                "job": st.column_config.TextColumn("Job", width="medium"),
+                                "cvs": st.column_config.TextColumn("CVs"),
+                                "versions": st.column_config.NumberColumn("Versions", width="small"),
+                                "opened": st.column_config.TextColumn("Portfolio opened", width="medium"),
+                                "offer": st.column_config.LinkColumn("Offer", display_text="open")})
+    tags = [t["tag"] for t in saved]
+    if st.session_state.get("tl_pick") not in tags:  # deleted, or nothing picked yet: the latest
+        st.session_state["tl_pick"] = tags[0]
+    p1, p2, p3, p4, p5, p6 = st.columns([1.5, 2.7, 1.6, 0.8, 0.8, 0.9], vertical_alignment="bottom")
+    pick = p1.selectbox("Tag", tags, key="tl_pick", label_visibility="collapsed")
+    t = saved[tags.index(pick)]
+    files = t["files"]
+    if st.session_state.get(f"tl_v_{pick}", 0) >= len(files):
+        st.session_state[f"tl_v_{pick}"] = 0
+    i = p2.selectbox("Version", range(len(files)), key=f"tl_v_{pick}", label_visibility="collapsed",
+                     format_func=lambda n: _version_label(files[n], len({x.get("design") for x in files}) > 1))
+    f = files[i]
+    p = Path(f["path"])
+    if p.is_file():  # downloaded under the CV's clean name (the file to send), whichever version it is
+        p3.download_button(f.get("name") or p.name, p.read_bytes(), f.get("name") or p.name, icon=":material/download:",
+                           width="stretch", key=f"tl_dl_{pick}_{f['file']}")
+    view = p4.toggle("View", key="tl_view")
+    with p5.popover("Link", icon=":material/link:", width="stretch"):
+        st.code(cvlib.tagged_url(t["portfolio"] or portfolio, t["tag"]), language=None)
+        st.caption("For an email or a post")
+    with p6.popover("Delete", icon=":material/delete:", width="stretch"):
+        if len(files) > 1 and st.button("This version", key=f"tl_del1_{pick}_{f['file']}", icon=":material/delete:",
+                                        width="stretch"):
+            cvlib.delete_custom(t["tag"], lib, f["file"], s)
+            st.rerun()
+        if st.button(f"Whole tag ({len(files)} PDF{'s' if len(files) > 1 else ''})", key=f"tl_delt_{pick}",
+                     type="primary", icon=":material/delete:", width="stretch"):
+            cvlib.delete_custom(t["tag"], lib, s=s)
+            st.rerun()
+    st.caption(f":material/folder: {Path(t['folder'])}")
+    if view and p.is_file():
+        st.image(cvlib.page_png(p, 900), width=620)
+
+
 def page_cvs():
     shell("CVs")
     tc = _track_cfg()
     new = dict(tc)
-    top = st.container()  # the new-CV card is drawn above the library options, which it reads
+    top = st.container()  # "No CV found", above the library options
+    custom_box = st.container()  # then the custom-tag card, filled once the library is read
     with SessionLocal() as s:
         list_box = st.container(border=True, key="card_tracked_list")
         lib_ok = bool(cvlib.designs(tc["library"] or str(cvlib.DEFAULT_LIBRARY)))
@@ -1658,82 +1831,11 @@ def page_cvs():
         if not ds:
             top.html('<div class="jf-empty"><div class="jf-big">No CV found</div>Set the folder in Library &amp; options</div>')
         else:
-            with top, st.container(border=True, key="card_make_cv"):
-                section("New CV")
-                with st.form("make_tracked_cv", border=False):
-                    x, y, z = st.columns(3)
-                    company, title, url = x.text_input("Company *"), y.text_input("Job title"), z.text_input("Offer link")
-                    text = st.text_area("Offer text", height=90, placeholder="Optional")
-                    vs = ds[new["design"]]
-                    x, y = st.columns([2, 1], vertical_alignment="bottom")
-                    choice = x.selectbox("CV", ["auto"] + [v.key for v in vs],
-                                         format_func=lambda k: "Automatic" if k == "auto"
-                                         else next(v.label for v in vs if v.key == k))
-                    if y.form_submit_button("Make the CV", icon=":material/qr_code_2:", type="primary", width="stretch"):
-                        if not company.strip():
-                            st.warning("Company required.")
-                        else:
-                            v = (cvlib.pick_variant(vs, title, text)[0] if choice == "auto"
-                                 else next(x for x in vs if x.key == choice))
-                            with st.spinner("Making the CV…"):
-                                try:
-                                    rec = cvlib.make_tracked_cv(s, v, company.strip(), title.strip(), "", url.strip(), APPLICANT,
-                                                                f"{title}\n{text}" if text.strip() else "", _cv_ai(new))
-                                    st.session_state["made_cv"] = rec.id
-                                except (RuntimeError, OSError) as e:
-                                    s.rollback()
-                                    st.error(str(e))
-                made = s.get(TrackedCV, st.session_state.get("made_cv") or 0)
-                if made:
-                    a, b = st.columns([1, 2], vertical_alignment="center")
-                    with a:
-                        _tracked_download(made, f"mdl{made.id}")
-                    b.html(chips([(made.tag, "navy"), (made.employer, "")]))
-                    _adapted_box(made)
-        rows = s.query(TrackedCV).order_by(TrackedCV.created.desc(), TrackedCV.id.desc()).all()  # after the form: a CV just made is listed
-        with list_box:
-            visits = _visits(s)
-            seen = sum(1 for r in rows if r.tag in visits)
-            h1, h2 = st.columns([4, 1], vertical_alignment="center")
-            h1.html(f'<div class="jf-section">Made · {len(rows)}' + (f' · {seen} opened' if seen else '') + '</div>')
-            with h2.popover("Visits", icon=":material/visibility:", width="stretch"):
-                got = st.file_uploader("Visit sheet (CSV)", type="csv", key="visits_csv")
-                if got is not None and st.session_state.get("visits_done") != got.file_id:
-                    tags = cvlib.read_visits(got.getvalue())
-                    set_setting(s, "portfolio_visits", {"tags": tags, "imported": datetime.now().isoformat(timespec="minutes")})
-                    st.session_state["visits_done"] = got.file_id
-                    st.rerun()
-                imp = (get_setting(s, "portfolio_visits", {}) or {}).get("imported", "")
-                if imp:
-                    st.caption(f"Last import: {imp.replace('T', ' ')}")
-            if not rows:
-                st.caption("None yet")
-            else:
-                local = lambda d: d.replace(tzinfo=timezone.utc).astimezone() if d else None  # noqa: E731
-                table = pd.DataFrame([{"made": local(r.created), "company": r.employer,
-                                       "opened": cvlib.opened_label(visits.get(r.tag)), "job": r.title,
-                                       "CV": f"{r.variant} · {r.design}", "tag": r.tag,
-                                       "offer": web_link(r.offer_url) or None} for r in rows])
-                st.dataframe(table if table.offer.notna().any() else table.drop(columns=["offer"]),  # no empty column
-                             hide_index=True, width="stretch", height=min(400, 38 + 35 * len(rows)),
-                             column_config={"made": st.column_config.DatetimeColumn("Made", format="DD MMM, HH:mm"),
-                                            "company": st.column_config.TextColumn("Company"),
-                                            "opened": st.column_config.TextColumn("Portfolio opened", width="medium"),
-                                            "job": st.column_config.TextColumn("Job", width="large"),
-                                            "CV": st.column_config.TextColumn("CV"),
-                                            "tag": st.column_config.TextColumn("QR code"),
-                                            "offer": st.column_config.LinkColumn("Offer", display_text="open")})
-                a, b, c2 = st.columns([3, 2, 1], vertical_alignment="bottom")
-                pick = a.selectbox("CV", [r.id for r in rows], label_visibility="collapsed", format_func=lambda i: next(
-                    f"{r.tag} — {r.employer}" for r in rows if r.id == i))
-                r = next(x for x in rows if x.id == pick)
-                with b:
-                    _tracked_download(r, f"ldl{r.id}")
-                with c2.popover("Delete", icon=":material/delete:", width="stretch"):
-                    st.caption(f"Delete {r.tag}?")
-                    if st.button("Delete", icon=":material/delete:", key=f"ldel{r.id}", type="primary", width="stretch"):
-                        cvlib.delete_tracked(s, r.id)
-                        st.rerun()
+            saved = cvlib.custom_tags(new["library"])
+            with custom_box:
+                _custom_tag_card(s, ds, new["design"], new["library"], saved)
+            with list_box:
+                _tagged_list(s, saved, new["library"], cvlib.portfolio_url(ds[new["design"]][0].source.parent))
     if new.get("library") == str(cvlib.DEFAULT_LIBRARY):
         new["library"] = ""
     autosave("tracked_cv", new, tc)
@@ -2204,6 +2306,119 @@ def _model_bar(prov, model, slot, rec, now, gone):
 APP_STATE_CHIP = {"applied": "navy", "interview": "yellow", "offer": "green", "rejected": "red", "withdrawn": ""}
 
 
+# =================================================================== tracking IDs (Applications page, jobfinder/jobtrack.py)
+# The user's requests (25-26 Dec 2026): any CV made for one job offer with a unique tracking ID ('company-a1b2c3') in its
+# portfolio link and QR code, saved with the company and the job title in a CSV file at Generate; a visit's ID found
+# back; the application filled with that CV attached; many applications sent quickly; the CVs kept in a folder of their
+# own (<CV folder>/Applications) that one click empties, the CSV keeping the tracking. Nothing else.
+def _tracked_new_card(s, ds, design, lib):
+    """'New tracked CV': the company, the job title, the offer link and any CV of the library, then Generate (a new ID,
+    the CV made with it, its row added to the CSV) or Generate and fill (the same, then its application opened in the
+    window with that CV attached). The fields are emptied for the next offer; the fills queue up in the window."""
+    if st.session_state.pop("tk_clear", False):  # the offer before was made: the next one typed at once
+        for k in ("tk_company", "tk_title", "tk_url"):
+            st.session_state[k] = ""
+    with st.container(border=True, key="card_track_new"):
+        section("New tracked CV")
+        a, b, c3 = st.columns(3)
+        company = a.text_input("Company *", key="tk_company", max_chars=200)
+        title = b.text_input("Job title *", key="tk_title", max_chars=300)
+        url = c3.text_input("Offer link", key="tk_url", max_chars=1000, placeholder="https://…")
+        cvs = {f"{v.design}/{v.key}": v for d in sorted(ds, key=lambda d: d != design) for v in ds[d]}  # every CV
+        x, y, z = st.columns([2.4, 0.8, 1.1], vertical_alignment="bottom")
+        pick = x.selectbox("CV", list(cvs), key="tk_cv", format_func=lambda k: f"{_cv_short(cvs[k])} · {cvs[k].design}")
+        ready = bool(company.strip() and title.strip())
+        (ok, why), known = apply_form.can_open_window(), bool(ap["first_name"] and ap["last_name"] and ap["email"])
+        make = y.button("Generate", icon=":material/qr_code_2:", width="stretch", key="tk_go", disabled=not ready)
+        fill = z.button("Generate and fill", icon=":material/assignment_turned_in:", type="primary", width="stretch",
+                        key="tk_go_fill", disabled=not (ready and web_link(url) and ok and known),
+                        help=why or (None if known else "Add your name and email (Search › Your details)")
+                        if web_link(url) else "Needs the offer link")
+        if not (make or fill):
+            return
+        v, rows = cvs[pick], jobtrack.read(lib)
+        taken = ({t for (t,) in s.query(TrackedCV.tag).all()} | {r["tag"] for r in rows}
+                 | {p.name for p in cvlib.tagged_dir(lib).glob("*")} | {p.name for p in jobtrack.folder(lib).glob("*")})
+        tag = jobtrack.new_tag(company, taken)  # a new ID at every Generate
+        with st.spinner("Making the CV…"):
+            try:
+                rec = cvlib.make_tracked_cv(s, v, company.strip(), title.strip(), jobtrack.job_key(tag), url.strip(),
+                                            APPLICANT, tag=tag, root=jobtrack.folder(lib))
+            except (ValueError, RuntimeError, OSError) as e:
+                s.rollback()
+                st.error(_short_err(e))
+                return
+            # written before any other Streamlit call: a click elsewhere during the build stops the run at the next one
+            jobtrack.write(lib, [{"generated": datetime.now().astimezone().isoformat(timespec="seconds"), "tag": rec.tag,
+                                  "company": company.strip(), "title": title.strip(), "offer_url": url.strip(),
+                                  "cv": f"{_cv_short(v)} · {v.design}", "cv_file": rec.pdf_path,
+                                  **jobtrack.links(cvlib.portfolio_url(v.source.parent), rec.tag)}, *rows])
+        if fill:
+            from types import SimpleNamespace
+            _start_fill(s, SimpleNamespace(uid=jobtrack.job_key(rec.tag)), web_link(url))
+        st.session_state.update(tk_pick=rec.tag, tk_clear=True)  # the list below opens on it
+        st.session_state.pop("tk_find", None)
+        st.toast(f"{rec.tag} saved" + (" · filling" if fill else ""), icon=":material/check:")
+        st.rerun()
+
+
+def _tracked_list_card(s, rows, lib):
+    """'Tracking IDs': the IDs made, the latest first; a visit's ID (or its whole link) pasted in Find gives its job.
+    The ID chosen: its CV downloaded, or its application opened and filled with that CV attached. 'Delete CVs' empties
+    the CVs' folder; the IDs stay in the CSV (and here), so a visit still gives its job."""
+    with st.container(border=True, key="card_track_list"):
+        n, size = jobtrack.cvs_in(lib)
+        h1, h2 = st.columns([4, 1], vertical_alignment="center")
+        h1.html(f'<div class="jf-section">Tracking IDs · {len(rows)}</div>')
+        with h2.popover("Delete CVs", icon=":material/delete:", width="stretch", disabled=not n):
+            st.caption(f"{n} PDF{'s' if n != 1 else ''} · {size / 1e6:.1f} MB · the tracking stays")
+            if st.button("Delete them", key="tk_clear_all", type="primary", icon=":material/delete:", width="stretch"):
+                gone = jobtrack.clear_cvs(lib)
+                s.query(TrackedCV).filter(TrackedCV.job_uid.like(jobtrack.KEY_PREFIX + "%")).delete(
+                    synchronize_session=False)
+                s.commit()
+                st.toast(f"{gone} PDF{'s' if gone != 1 else ''} deleted", icon=":material/delete:")
+                st.rerun()
+        q = st.text_input("Find", key="tk_find", placeholder="Paste an ID or a visit's link", icon=":material/search:",
+                          label_visibility="collapsed")
+        shown = jobtrack.search(rows, q)
+        if not shown:
+            st.caption("No ID found")
+            return
+        st.dataframe(pd.DataFrame([{"generated": _iso_local(r["generated"]), "tag": r["tag"], "company": r["company"],
+                                    "job": r["title"], "cv": r["cv"].split(" — ")[0]} for r in shown]),
+                     hide_index=True, width="stretch", height=min(320, 38 + 35 * len(shown)),
+                     column_config={"generated": st.column_config.DatetimeColumn("Generated", format="DD MMM, HH:mm"),
+                                    "tag": st.column_config.TextColumn("Tracking ID"),
+                                    "company": st.column_config.TextColumn("Company"),
+                                    "job": st.column_config.TextColumn("Job title", width="medium"),
+                                    "cv": st.column_config.TextColumn("CV")})
+        tags = [r["tag"] for r in shown]
+        if st.session_state.get("tk_pick") not in tags:
+            st.session_state["tk_pick"] = tags[0]
+        p1, p2, p3 = st.columns([1.4, 1.6, 1], vertical_alignment="center")
+        pick = p1.selectbox("Tracking ID", tags, key="tk_pick", label_visibility="collapsed")
+        r = shown[tags.index(pick)]
+        key, pdf = jobtrack.job_key(pick), Path(r["cv_file"] or "")
+        if pdf.is_file():
+            p2.download_button(pdf.name, pdf.read_bytes(), pdf.name, icon=":material/download:", width="stretch",
+                               key=f"tk_dl_{pick}")
+        else:
+            p2.caption("CV deleted")
+        target, (ok, why) = web_link(r["offer_url"]) or "", apply_form.can_open_window()
+        if p3.button("Open and fill", key=f"tk_fill_{pick}", icon=":material/assignment_turned_in:", width="stretch",
+                     disabled=not (ok and target and pdf.is_file()), help=why or (None if target else "No offer link")):
+            from types import SimpleNamespace
+            _start_fill(s, SimpleNamespace(uid=key), target)
+        st.caption(f":material/folder: CVs: {jobtrack.folder(lib)}  ·  tracking: {jobtrack.csv_path(lib)}")
+        stt = apply_form.WINDOW.status.get(key)
+        if stt:  # the window's state, as on the Results page
+            if st.button("Continue", key=f"tk_cont_{pick}", icon=":material/play_arrow:", disabled=stt.get("state") == "queued",
+                         help="After you act in the window"):
+                apply_form.WINDOW.resume(key, _apply_job(key))
+            st.fragment(run_every=2)(_apply_status)(key)
+
+
 def page_applications():
     shell("Applications")
     with SessionLocal() as s:
@@ -2217,6 +2432,13 @@ def page_applications():
                           columns=["id", "applied_on", "title", "company", "location", "status", "note", "opened", "link",
                                    "remove"])
         _followup_panel(s)
+        tc = _track_cfg()  # any CV with its own tracking ID for one job offer (25 Dec 2026)
+        lib, (ds, design) = tc["library"] or None, _library(tc)
+        if ds:
+            _tracked_new_card(s, ds, design, lib)
+        track_rows = jobtrack.read(lib)
+        if track_rows:
+            _tracked_list_card(s, track_rows, lib)
         if not df.empty:
             counts = df.status.value_counts()
             st.html(chips([(f"{len(df)} application{'s' if len(df) != 1 else ''}", "navy")]

@@ -4,6 +4,7 @@ usage: python -m jobfinder.launch [--port 8501]
 The app runs on this computer only (127.0.0.1); the browser's control port too (JOBFINDER_BROWSER_PORT, 9333)."""
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -28,16 +29,28 @@ def main():
         except Exception:
             time.sleep(0.5)
     from playwright.sync_api import sync_playwright
-    from jobfinder.apply import start_app_browser
+    from jobfinder.apply import start_app_browser, stop_app_browser
     with sync_playwright() as pw:
         exe = pw.chromium.executable_path
     if not start_app_browser(exe, url):
         print("The browser did not start; open", url, "yourself.")
     print(f"Job Finder: {url} (its browser is open; close this terminal or press Ctrl+C to stop the app)")
+
+    def stop(*_):  # the terminal closed, or `kill`: stopped like Ctrl+C
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, stop)
     try:
         app.wait()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # the app stops itself (jobfinder/shutdown.py): its scan kept to resume, its processes ended
         app.terminate()
+        try:
+            app.wait(30)
+        except subprocess.TimeoutExpired:
+            app.kill()
+    finally:
+        stop_app_browser()  # in case the app could not close it
 
 
 if __name__ == "__main__":

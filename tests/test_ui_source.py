@@ -188,3 +188,51 @@ def test_the_statistics_page_compares_two_stored_runs_and_deletes_them():
     assert 'popover("Delete all"' in hist and "market.delete_all_runs(s)" in hist
     assert "stats_hist_n=n + 1" in hist  # a new table after a deletion: no selection left on other rows
     assert "help=" not in page + pick + hist  # titles and numbers, no explanations
+
+
+def test_the_cvs_page_makes_and_lists_cvs_with_a_custom_tag():
+    """The user's requests (25 Dec 2026): a tag of their own on the QR code and links (custom tag card; the New CV
+    form removed at the user's request), the PDFs saved in a sub-folder of the CV folder, every version kept, each one viewed, downloaded or deleted
+    in a list read from the disk; nothing changed on the other pages."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    page = fns["page_cvs"]
+    assert "_custom_tag_card(s, ds, new[\"design\"], new[\"library\"], saved)" in page and "_tagged_list(s, saved" in page
+    assert "saved = cvlib.custom_tags(new[\"library\"])" in page
+    assert "make_tracked_cv" not in page and "New CV" not in page  # the New CV form is gone (user, 25 Dec 2026)
+    assert "cvlib.make_custom_cvs(" in fns["_custom_tag_card"] and "TrackedCV.tag" in fns["_custom_tag_card"]
+    for call in ("cvlib.delete_custom(", "cvlib.opened_label(", "download_button(", "cvlib.page_png(", "read_visits("):
+        assert call in fns["_tagged_list"], call
+    assert "tag=" not in fns["_make_tracked"] and "Tag" not in fns["_tracked_cv"]  # the offer's card is as it was
+
+
+def test_the_applications_page_makes_cvs_with_a_tracking_id_and_fills_with_them():
+    """The user's request (25 Dec 2026): on the Applications page, any CV made for one job offer with a unique ID
+    ('company-a1b2c3') in its portfolio link and QR code, saved with the company and the job title in a CSV file at
+    Generate; a visit's ID found back; the application filled with that CV attached. No accessory parts."""
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fns = {n.name: ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef)}
+    page = fns["page_applications"]
+    assert "_tracked_new_card(s, ds, design, lib)" in page and "_tracked_list_card(s, track_rows, lib)" in page
+    new = fns["_tracked_new_card"]
+    for call in ("jobtrack.new_tag(company, taken)", "cvlib.make_tracked_cv(", "jobtrack.job_key(tag)",
+                 "tag=tag, root=jobtrack.folder(lib))", "jobtrack.write(lib,", "jobtrack.links(", "for d in sorted(ds",
+                 '"Generate and fill"', "_start_fill(s, SimpleNamespace(uid=jobtrack.job_key(rec.tag)), web_link(url))",
+                 'st.session_state.pop("tk_clear", False)'):
+        assert call in new, call
+    # the fill starts after the CV and its row are saved (the window attaches that CV)
+    assert new.index("jobtrack.write(lib,") < new.index("_start_fill(")
+    for gone in ("toggle(", "text_area(", "popover(", "_cv_ai(", "auto"):  # the user: nothing but what was asked
+        assert gone not in new, gone
+    lst = fns["_tracked_list_card"]
+    for call in ("jobtrack.search(rows, q)", "download_button(", "_start_fill(s, SimpleNamespace(uid=key), target)",
+                 "WINDOW.resume(key,", "(_apply_status)(key)"):
+        assert call in lst, call
+    assert "jobtrack.clear_cvs(lib)" in lst and "jobtrack.cvs_in(lib)" in lst  # 'Delete CVs': the folder emptied
+    for gone in ("toggle(", "Application(", "delete_custom("):
+        assert gone not in lst, gone
+    # the offer of an ID is not among the results: the window still has its title, company and CV
+    assert "_tracked_offer(s, uid)" in fns["_apply_job"] and "_tracked_offer(s, uid)" in fns["_prepare_letter"]
+    assert "jobtrack.is_typed_key(uid)" in fns["_apply_cv"]
